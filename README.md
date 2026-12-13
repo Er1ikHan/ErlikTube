@@ -24,6 +24,9 @@
   </p>
 </div>
 
+> **ErlikLyrics Companion (Minecraft 26.2 Fabric):**
+> Bu fork, **[Er1ikHan/ErlikLyrics](https://github.com/Er1ikHan/ErlikLyrics)** ([Modrinth](https://modrinth.com/mod/erliklyrics)) senkronize şarkı sözü moduyla tam uyumlu çalışacak şekilde hazırlanmış `ytm-rs` eşlikçi deposudur (`GPL-3.0`). Dahili **Discord Rich Presence**, yerel `.json.gz` söz önbelleği paylaşımı, 3 katmanlı söz/otomatik YouTube altyazı desteği ve tüm ek özellikler için **[ERLIKLYRICS.md](ERLIKLYRICS.md)** ve **[Releases](https://github.com/Er1ikHan/ytm-rs/releases)** sayfasına bakın.
+
 <p align="center">
   <img src="docs/readme/v3/hero.webp" alt="ytm-rs playing the cure by Olivia Rodrigo with synced lyrics in the Apple Music theme, in front of the Home page, with the mini player floating over both" width="100%">
 </p>
