@@ -518,6 +518,19 @@ impl App {
                     self.backend.request(Req::Subscribe { channel_id, on });
                 }
             }
+            Action::YtSubscribe { channel_id, on } => {
+                if !self.logged_in {
+                    self.toast(crate::tr!("status-sign-in-subscribe"));
+                } else if self.subscriptions.start(&channel_id, on) {
+                    if let Some(ch) = self.yt_state.channel.as_mut().filter(|c| c.id == channel_id) {
+                        ch.subscribed = Some(on);
+                    }
+                    if let Some(wd) = self.yt_state.watch.as_mut().filter(|w| w.video.as_ref().and_then(|v| v.channel_id.as_deref()) == Some(channel_id.as_str())) {
+                        wd.subscribed = Some(on);
+                    }
+                    self.backend.request(Req::Subscribe { channel_id, on });
+                }
+            }
             Action::HomeChip(params) => {
                 self.home_loading = true;
                 if let Some(h) = &mut self.home {
@@ -808,7 +821,7 @@ impl App {
         if prev {
             self.prev();
         }
-        if lyr {
+        if lyr && !(self.app_mode == super::AppMode::YouTube && (matches!(self.page, Page::YtWatch(_)) || self.fullscreen)) {
             self.toggle_lyrics();
         }
         if queue {
@@ -920,6 +933,9 @@ impl App {
     pub(super) fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
         self.fullscreen = on;
         self.video_full = false;
+        if !on && self.app_mode == super::AppMode::YouTube {
+            self.np_open = false;
+        }
         // A seek dragged when the view changed under it ends, and the cover player starts out shown.
         self.seek_drag = None;
         super::nowplaying::wake_cover_player(ctx);

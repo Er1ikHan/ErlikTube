@@ -361,6 +361,7 @@ pub enum Action {
     SaveToLibrary(Target, bool),
     /// Subscribe to the open artist (true), or unsubscribe.
     Subscribe(bool),
+    YtSubscribe { channel_id: String, on: bool },
     HomeChip(Option<String>),
     OpenNowPlaying(bool),
     /// Into the mini player (true) or back to the full window.
@@ -1629,7 +1630,7 @@ impl App {
             app_mode: AppMode::Music,
             startup_picker_open: std::env::var_os("YTM_SMOKE").is_none(),
             pip_popup_open: false,
-            yt_state: Default::default(),
+            yt_state: youtube::YtState::load(&get),
         };
         app.queue.hide_explicit = hide_explicit;
         app.find.hide_explicit = hide_explicit;
@@ -1966,11 +1967,14 @@ impl App {
                 self.yt_state.search_results = None;
                 Some(Req::YtSearch { query: q.clone(), filter: self.yt_state.search_filter, continuation: None })
             }
-            Page::YtChannel(id) if self.yt_state.channel_id != *id || self.yt_state.channel.is_none() => {
+            Page::YtChannel(id) if self.yt_state.channel_id != *id || self.yt_state.channel.as_ref().is_none_or(|c| c.id != *id || c.tab != self.yt_state.channel_tab) => {
+                if self.yt_state.channel_id != *id {
+                    self.yt_state.channel_tab = crate::ytweb::YtChannelTab::Videos;
+                }
                 self.yt_state.channel_id = id.clone();
                 self.yt_state.channel_loading = true;
                 self.yt_state.channel_error = None;
-                Some(Req::YtChannel { id: id.clone(), continuation: None })
+                Some(Req::YtChannel { id: id.clone(), tab: self.yt_state.channel_tab, continuation: None })
             }
             Page::YtWatch(vid) if self.yt_state.watch_id != *vid || self.yt_state.watch.is_none() => {
                 self.yt_state.watch_id = vid.clone();
@@ -1980,6 +1984,10 @@ impl App {
             }
             _ => None,
         };
+        if let Page::YtWatch(vid) = &self.page {
+            let vid = vid.clone();
+            youtube::prepare_captions_for(self, &vid);
+        }
         // The spinner is only for a page with nothing to show yet.
         let cached = match &self.page {
             Page::Home => self.home.is_some(),
@@ -1998,7 +2006,7 @@ impl App {
             Page::YtLibrary(YtLibKind::Playlists) => self.yt_state.lib_playlists.is_some(),
             Page::YtLibrary(k) => self.yt_state.feed_for(*k).is_some(),
             Page::YtSearch(q) => self.yt_state.search_query == *q && self.yt_state.search_results.is_some(),
-            Page::YtChannel(id) => self.yt_state.channel.as_ref().is_some_and(|c| c.id == *id),
+            Page::YtChannel(id) => self.yt_state.channel.as_ref().is_some_and(|c| c.id == *id && c.tab == self.yt_state.channel_tab),
             Page::YtWatch(_) => true,
             _ => false,
         };
@@ -3248,6 +3256,7 @@ impl eframe::App for App {
         storage.set_string("seek_knob_always", b(self.seek_knob_always));
         storage.set_string("centered_search_bar", b(self.centered_search_bar));
         storage.set_string("time_left", b(self.time_left));
+        self.yt_state.save(storage);
         storage.set_string("sponsorblock", b(self.sponsorblock));
         storage.set_string("download_liked", b(self.download_liked));
         storage.set_string("keep_downloaded_playlists", b(self.keep_downloaded_playlists));

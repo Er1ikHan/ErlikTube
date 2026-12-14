@@ -140,17 +140,86 @@ pub struct YtSearchPage {
     pub continuation: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
+pub enum YtChannelTab {
+    #[default]
+    Videos,
+    Shorts,
+    Live,
+    Playlists,
+}
+
+impl YtChannelTab {
+    pub const ALL: [Self; 4] = [Self::Videos, Self::Shorts, Self::Live, Self::Playlists];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Videos => "Videolar",
+            Self::Shorts => "Shorts",
+            Self::Live => "Canlı",
+            Self::Playlists => "Oynatma Listeleri",
+        }
+    }
+
+    pub fn params(self) -> &'static str {
+        match self {
+            Self::Videos => "EgZ2aWRlb3PyBgQKAjoA",
+            Self::Shorts => "EgZzaG9ydHPyBgUKA5oBAA%3D%3D",
+            Self::Live => "EgdzdHJlYW1z8gYECgJ6AA%3D%3D",
+            Self::Playlists => "EglwbGF5bGlzdHPyBgQKAkIA",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct YtChannelPage {
     pub id: String,
+    pub tab: YtChannelTab,
     pub name: String,
     pub handle: Option<String>,
     pub subs: Option<String>,
+    pub subscribed: Option<bool>,
     pub description: Option<String>,
     pub avatar: Option<String>,
     pub banner: Option<String>,
     pub videos: Vec<YtVideo>,
+    pub playlists: Vec<YtPlaylistItem>,
     pub continuation: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YtChapter {
+    pub start_secs: u32,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct YtCaptionTrack {
+    pub base_url: String,
+    pub language_code: String,
+    pub name: String,
+    pub is_auto: bool,
+    pub is_translatable: bool,
+    pub vss_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YtTranslationLang {
+    pub code: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct YtCaptionsInfo {
+    pub tracks: Vec<YtCaptionTrack>,
+    pub translation_langs: Vec<YtTranslationLang>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YtCaptionCue {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -161,7 +230,9 @@ pub struct YtWatchData {
     pub views: Option<String>,
     pub date: Option<String>,
     pub subs: Option<String>,
+    pub subscribed: Option<bool>,
     pub channel_avatar: Option<String>,
+    pub chapters: Vec<YtChapter>,
     pub related: Vec<YtVideo>,
 }
 
@@ -292,19 +363,105 @@ pub async fn search(api: &Api, query: &str, filter: YtSearchFilter, continuation
     Ok(parse_search(&v))
 }
 
-pub async fn channel(api: &Api, channel_id: &str, continuation: Option<&str>) -> anyhow::Result<YtChannelPage> {
+pub async fn channel(api: &Api, channel_id: &str, tab: YtChannelTab, continuation: Option<&str>) -> anyhow::Result<YtChannelPage> {
     let body = match continuation {
         Some(c) => json!({ "continuation": c }),
-        // params: Videos tab on channel pages ("EgZ2aWRlb3PyBgQKAjoA")
-        None => json!({ "browseId": channel_id, "params": "EgZ2aWRlb3PyBgQKAjoA" }),
+        None => json!({ "browseId": channel_id, "params": tab.params() }),
     };
     let v = post(api, "browse", body, true).await?;
-    Ok(parse_channel(channel_id, &v))
+    Ok(parse_channel(channel_id, tab, &v))
 }
 
 pub async fn watch_next(api: &Api, video_id: &str) -> anyhow::Result<YtWatchData> {
     let v = post(api, "next", json!({ "videoId": video_id }), true).await?;
     Ok(parse_watch_next(video_id, &v))
+}
+
+pub async fn add_to_watch_later(api: &Api, video_id: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(api.account().is_some(), "Daha Sonra İzle için Google hesabınızla giriş yapın.");
+    post(
+        api,
+        "browse/edit_playlist",
+        json!({
+            "playlistId": "WL",
+            "actions": [{
+                "addedVideoId": video_id,
+                "action": "ACTION_ADD_VIDEO",
+            }]
+        }),
+        true,
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn caption_tracks(api: &Api, video_id: &str) -> anyhow::Result<YtCaptionsInfo> {
+    let loc = api.locale();
+    let http = crate::proxy::http();
+    let android_body = json!({
+        "context": {
+            "client": {
+                "clientName": "ANDROID",
+                "clientVersion": "20.10.38",
+                "androidSdkVersion": 35,
+                "hl": loc.hl,
+                "gl": loc.gl,
+            }
+        },
+        "videoId": video_id,
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+    });
+    let resp = http
+        .post(format!("{ORIGIN}/youtubei/v1/player?prettyPrint=false"))
+        .header("User-Agent", "com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip")
+        .header("X-YouTube-Client-Name", "3")
+        .header("X-YouTube-Client-Version", "20.10.38")
+        .header("Origin", ORIGIN)
+        .timeout(Duration::from_secs(10))
+        .json(&android_body)
+        .send()
+        .await;
+
+    let mut info = if let Ok(r) = resp && r.status().is_success() {
+        let v: Value = r.json().await.unwrap_or(Value::Null);
+        parse_captions_info(&v)
+    } else {
+        YtCaptionsInfo::default()
+    };
+
+    if info.tracks.is_empty() {
+        if let Ok(v) = post(api, "player", json!({ "videoId": video_id, "contentCheckOk": true, "racyCheckOk": true }), true).await {
+            let fallback = parse_captions_info(&v);
+            if !fallback.tracks.is_empty() {
+                info = fallback;
+            }
+        }
+    }
+
+    if info.translation_langs.is_empty() && !info.tracks.is_empty() {
+        info.translation_langs = default_translation_langs();
+    }
+    Ok(info)
+}
+
+pub async fn fetch_caption_cues(base_url: &str, tlang: Option<&str>) -> anyhow::Result<Vec<YtCaptionCue>> {
+    let url = build_timedtext_url(base_url, tlang);
+    let body = crate::proxy::http()
+        .get(&url)
+        .header("User-Agent", webmusic::UA)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+
+    let mut cues = parse_json3_captions(&body);
+    if cues.is_empty() && body.trim_start().starts_with('<') {
+        cues = parse_xml_captions(&body);
+    }
+    Ok(cues)
 }
 
 // ------------------------------------------------------------------ JSON helpers
@@ -557,10 +714,37 @@ fn playlist_from_renderer(p: &Value) -> Option<YtPlaylistItem> {
     })
 }
 
+fn video_from_shorts_lockup(s: &Value) -> Option<YtVideo> {
+    let id = s["onTap"]["innertubeCommand"]["reelWatchEndpoint"]["videoId"]
+        .as_str()
+        .or_else(|| s["entityId"].as_str().and_then(|e| e.strip_prefix("shorts-shelf-item-")))
+        .map(str::trim)?;
+    if id.len() != 11 {
+        return None;
+    }
+    let title = non_empty_text(&s["overlayMetadata"]["primaryText"])
+        .or_else(|| non_empty_text(&s["accessibilityText"]))
+        .unwrap_or_else(|| id.to_owned());
+    let views = non_empty_text(&s["overlayMetadata"]["secondaryText"]);
+    let thumbs = thumbs_of(&s["thumbnailViewModel"]["thumbnailViewModel"]["image"]);
+    Some(YtVideo {
+        id: id.to_owned(),
+        title,
+        channel: String::new(),
+        channel_id: None,
+        thumbs,
+        duration: Some("Shorts".to_owned()),
+        duration_secs: None,
+        views,
+        published: None,
+        is_live: false,
+    })
+}
+
 fn walk_feed(v: &Value, videos: &mut Vec<YtVideo>, seen: &mut HashSet<String>, cont: &mut Option<String>) {
     match v {
         Value::Object(map) => {
-            for key in ["videoRenderer", "gridVideoRenderer", "compactVideoRenderer", "playlistVideoRenderer"] {
+            for key in ["videoRenderer", "gridVideoRenderer", "compactVideoRenderer", "playlistVideoRenderer", "reelItemRenderer"] {
                 if let Some(r) = map.get(key) {
                     if let Some(vid) = video_from_renderer(r) {
                         if seen.insert(vid.id.clone()) {
@@ -569,6 +753,14 @@ fn walk_feed(v: &Value, videos: &mut Vec<YtVideo>, seen: &mut HashSet<String>, c
                     }
                     return;
                 }
+            }
+            if let Some(s) = map.get("shortsLockupViewModel") {
+                if let Some(vid) = video_from_shorts_lockup(s) {
+                    if seen.insert(vid.id.clone()) {
+                        videos.push(vid);
+                    }
+                }
+                return;
             }
             if let Some(l) = map.get("lockupViewModel") {
                 if let Some(vid) = video_from_lockup(l) {
@@ -717,8 +909,34 @@ fn parse_search(v: &Value) -> YtSearchPage {
     out
 }
 
-fn parse_channel(channel_id: &str, v: &Value) -> YtChannelPage {
+fn find_subscribed_bool(v: &Value) -> Option<bool> {
+    match v {
+        Value::Object(map) => {
+            if let Some(sub) = map.get("subscribeButtonRenderer").and_then(|b| b["subscribed"].as_bool()) {
+                return Some(sub);
+            }
+            if let Some(sub) = map.get("subscribeButtonViewModel").and_then(|b| b["isSubscribed"].as_bool()) {
+                return Some(sub);
+            }
+            for child in map.values() {
+                if let Some(found) = find_subscribed_bool(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => arr.iter().find_map(find_subscribed_bool),
+        _ => None,
+    }
+}
+
+fn parse_channel(channel_id: &str, tab: YtChannelTab, v: &Value) -> YtChannelPage {
     let feed = parse_feed(v);
+    let mut playlists = Vec::new();
+    let mut seen_p = HashSet::new();
+    if tab == YtChannelTab::Playlists {
+        collect_playlists(v, &mut playlists, &mut seen_p);
+    }
     let hdr = &v["header"]["pageHeaderRenderer"];
     let c4 = &v["header"]["c4TabbedHeaderRenderer"];
     let meta = &v["metadata"]["channelMetadataRenderer"];
@@ -740,6 +958,7 @@ fn parse_channel(channel_id: &str, v: &Value) -> YtChannelPage {
         .or_else(|| thumbs_of(&c4["banner"]).into_iter().last())
         .map(|t| t.url);
     let subs = non_empty_text(&c4["subscriberCountText"]);
+    let subscribed = find_subscribed_bool(&v["header"]);
     let handle = meta["vanityChannelUrl"]
         .as_str()
         .and_then(|u| u.rsplit('/').next())
@@ -747,13 +966,16 @@ fn parse_channel(channel_id: &str, v: &Value) -> YtChannelPage {
 
     YtChannelPage {
         id: channel_id.to_owned(),
+        tab,
         name,
         handle,
         subs,
+        subscribed,
         description,
         avatar,
         banner,
         videos: feed.videos,
+        playlists,
         continuation: feed.continuation,
     }
 }
@@ -770,6 +992,7 @@ fn parse_watch_next(video_id: &str, v: &Value) -> YtWatchData {
     let mut date = None;
     let mut description = String::new();
     let mut subs = None;
+    let mut subscribed = None;
     let mut channel_avatar = None;
 
     if let Some(items) = results["results"]["results"]["contents"].as_array() {
@@ -801,6 +1024,7 @@ fn parse_watch_next(video_id: &str, v: &Value) -> YtWatchData {
                         owner["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str().map(str::to_owned)
                     });
                     subs = non_empty_text(&owner["subscriberCountText"]);
+                    subscribed = find_subscribed_bool(s);
                     channel_avatar = thumbs_of(&owner["thumbnail"]).into_iter().last().map(|t| t.url);
                 }
                 let desc = text_of(&s["attributedDescription"]);
@@ -834,10 +1058,12 @@ fn parse_watch_next(video_id: &str, v: &Value) -> YtWatchData {
         });
     }
     data.description = description;
+    data.chapters = parse_chapters(&data.description);
     data.likes = likes;
     data.views = views;
     data.date = date;
     data.subs = subs;
+    data.subscribed = subscribed;
     data.channel_avatar = channel_avatar;
 
     let mut seen = HashSet::new();
@@ -845,6 +1071,206 @@ fn parse_watch_next(video_id: &str, v: &Value) -> YtWatchData {
     let mut cont = None;
     walk_feed(&results["secondaryResults"]["secondaryResults"], &mut data.related, &mut seen, &mut cont);
     data
+}
+
+pub(crate) fn parse_chapters(description: &str) -> Vec<YtChapter> {
+    let clean_title = |s: &str| -> String {
+        s.trim()
+            .trim_matches(|c: char| matches!(c, '-' | '–' | '—' | '|' | ':' | '•' | '·'))
+            .trim()
+            .to_owned()
+    };
+    let extract_ts = |tok: &str| -> Option<u32> {
+        let stripped = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | '.' | ';'));
+        parse_duration_secs(stripped)
+    };
+    let mut found = Vec::new();
+    for raw in description.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() < 2 {
+            continue;
+        }
+        if let Some(secs) = extract_ts(tokens[0]) {
+            let title = clean_title(&tokens[1..].join(" "));
+            if !title.is_empty() {
+                found.push(YtChapter { start_secs: secs, title });
+            }
+        } else if let Some(secs) = extract_ts(tokens[tokens.len() - 1]) {
+            let title = clean_title(&tokens[..tokens.len() - 1].join(" "));
+            if !title.is_empty() {
+                found.push(YtChapter { start_secs: secs, title });
+            }
+        }
+    }
+    let mut strictly_inc = Vec::with_capacity(found.len());
+    for ch in found {
+        if strictly_inc.last().is_some_and(|prev: &YtChapter| ch.start_secs <= prev.start_secs) {
+            continue;
+        }
+        strictly_inc.push(ch);
+    }
+    if strictly_inc.len() >= 2 { strictly_inc } else { Vec::new() }
+}
+
+fn parse_captions_info(v: &Value) -> YtCaptionsInfo {
+    let r = &v["captions"]["playerCaptionsTracklistRenderer"];
+    let tracks = r["captionTracks"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    let base_url = t["baseUrl"].as_str()?.to_owned();
+                    let language_code = t["languageCode"].as_str().unwrap_or("und").to_owned();
+                    let is_auto = t["kind"].as_str() == Some("asr");
+                    let name = non_empty_text(&t["name"]).unwrap_or_else(|| language_code.clone());
+                    let is_translatable = t["isTranslatable"].as_bool().unwrap_or(false);
+                    let vss_id = t["vssId"].as_str().unwrap_or(&language_code).to_owned();
+                    Some(YtCaptionTrack { base_url, language_code, name, is_auto, is_translatable, vss_id })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let translation_langs = r["translationLanguages"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|l| {
+                    let code = l["languageCode"].as_str()?.to_owned();
+                    let name = non_empty_text(&l["languageName"]).unwrap_or_else(|| code.clone());
+                    Some(YtTranslationLang { code, name })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    YtCaptionsInfo { tracks, translation_langs }
+}
+
+fn default_translation_langs() -> Vec<YtTranslationLang> {
+    [
+        ("tr", "Türkçe"),
+        ("en", "English"),
+        ("de", "Deutsch"),
+        ("fr", "Français"),
+        ("es", "Español"),
+        ("it", "Italiano"),
+        ("pt", "Português"),
+        ("ru", "Русский"),
+        ("ja", "日本語"),
+        ("ko", "한국어"),
+        ("ar", "العربية"),
+        ("zh-Hans", "中文 (简体)"),
+    ]
+    .into_iter()
+    .map(|(code, name)| YtTranslationLang { code: code.to_owned(), name: name.to_owned() })
+    .collect()
+}
+
+pub(crate) fn build_timedtext_url(base_url: &str, tlang: Option<&str>) -> String {
+    let (base, query) = match base_url.split_once('?') {
+        Some((b, q)) => (b, q),
+        None => (base_url, ""),
+    };
+    let mut params: Vec<&str> = query
+        .split('&')
+        .filter(|p| !p.is_empty() && !p.starts_with("fmt=") && !p.starts_with("tlang="))
+        .collect();
+    params.push("fmt=json3");
+    let tlang_pair;
+    if let Some(code) = tlang.filter(|c| !c.is_empty()) {
+        tlang_pair = format!("tlang={code}");
+        params.push(&tlang_pair);
+    }
+    format!("{base}?{}", params.join("&"))
+}
+
+pub(crate) fn parse_json3_captions(body: &str) -> Vec<YtCaptionCue> {
+    let Ok(v) = serde_json::from_str::<Value>(body) else { return Vec::new() };
+    let Some(events) = v["events"].as_array() else { return Vec::new() };
+    let mut cues: Vec<YtCaptionCue> = Vec::new();
+    for ev in events {
+        let Some(start_ms) = ev["tStartMs"].as_u64() else { continue };
+        let Some(segs) = ev["segs"].as_array() else { continue };
+        let mut raw = String::new();
+        for s in segs {
+            if let Some(txt) = s["utf8"].as_str() {
+                raw.push_str(txt);
+            }
+        }
+        let cleaned = raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if cleaned.is_empty() {
+            continue;
+        }
+        let dur_ms = ev["dDurationMs"].as_u64().unwrap_or(0);
+        cues.push(YtCaptionCue {
+            start_ms,
+            end_ms: if dur_ms > 0 { start_ms.saturating_add(dur_ms) } else { start_ms },
+            text: cleaned,
+        });
+    }
+    for i in 0..cues.len() {
+        if cues[i].end_ms <= cues[i].start_ms {
+            let next_start = cues.get(i + 1).map(|c| c.start_ms).unwrap_or(cues[i].start_ms + 4000);
+            cues[i].end_ms = next_start.min(cues[i].start_ms + 5000).max(cues[i].start_ms + 800);
+        }
+    }
+    cues
+}
+
+fn unescape_xml(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&apos;", "'")
+}
+
+pub(crate) fn parse_xml_captions(body: &str) -> Vec<YtCaptionCue> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    while let Some(pos) = rest.find("<text ") {
+        rest = &rest[pos + 6..];
+        let Some(tag_end) = rest.find('>') else { break };
+        let attrs = &rest[..tag_end];
+        rest = &rest[tag_end + 1..];
+        let Some(close) = rest.find("</text>") else { break };
+        let inner = &rest[..close];
+        rest = &rest[close + 7..];
+
+        let attr_f64 = |key: &str| -> Option<f64> {
+            let pat = format!("{key}=\"");
+            let idx = attrs.find(&pat)? + pat.len();
+            let end = attrs[idx..].find('"')?;
+            attrs[idx..idx + end].parse::<f64>().ok()
+        };
+        let Some(start_s) = attr_f64("start") else { continue };
+        let dur_s = attr_f64("dur").unwrap_or(3.0).max(0.5);
+        let text = unescape_xml(inner)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if text.is_empty() {
+            continue;
+        }
+        let start_ms = (start_s.max(0.0) * 1000.0) as u64;
+        let end_ms = start_ms.saturating_add((dur_s * 1000.0) as u64);
+        out.push(YtCaptionCue { start_ms, end_ms, text });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -978,5 +1404,50 @@ mod tests {
         assert_eq!(w.related[0].id, "9bZkp7q19f0");
         assert_eq!(w.related[0].duration_secs, Some(252));
         assert_eq!(w.related[0].thumbs[0].url, "https://i.ytimg.com/vi/9bZkp7q19f0/hqdefault.jpg");
+    }
+
+    #[test]
+    fn parses_json3_captions() {
+        let json3 = r#"{
+            "events": [
+                { "tStartMs": 1000, "dDurationMs": 2500, "segs": [{ "utf8": "Merhaba " }, { "utf8": "dünya\n" }] },
+                { "tStartMs": 3500, "segs": [{ "utf8": "  \n" }] },
+                { "tStartMs": 4000, "segs": [{ "utf8": "İkinci satır" }] }
+            ]
+        }"#;
+        let cues = parse_json3_captions(json3);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].start_ms, 1000);
+        assert_eq!(cues[0].end_ms, 3500);
+        assert_eq!(cues[0].text, "Merhaba dünya");
+        assert_eq!(cues[1].start_ms, 4000);
+        assert_eq!(cues[1].end_ms, 8000);
+        assert_eq!(cues[1].text, "İkinci satır");
+    }
+
+    #[test]
+    fn parses_xml_captions_and_urls() {
+        let xml = r#"<transcript><text start="1.5" dur="2.25">Hello &amp; &#39;YouTube&#39;</text></transcript>"#;
+        let cues = parse_xml_captions(xml);
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].start_ms, 1500);
+        assert_eq!(cues[0].end_ms, 3750);
+        assert_eq!(cues[0].text, "Hello & 'YouTube'");
+
+        assert_eq!(
+            build_timedtext_url("https://www.youtube.com/api/timedtext?v=abc&lang=en&fmt=srv1", Some("tr")),
+            "https://www.youtube.com/api/timedtext?v=abc&lang=en&fmt=json3&tlang=tr"
+        );
+    }
+
+    #[test]
+    fn parses_chapters_from_description() {
+        let desc = "Açıklama metni\n0:00 Giriş\n01:25 - Ana Bölüm\n[1:02:03] Final";
+        let chapters = parse_chapters(desc);
+        assert_eq!(chapters.len(), 3);
+        assert_eq!(chapters[0], YtChapter { start_secs: 0, title: "Giriş".into() });
+        assert_eq!(chapters[1], YtChapter { start_secs: 85, title: "Ana Bölüm".into() });
+        assert_eq!(chapters[2], YtChapter { start_secs: 3723, title: "Final".into() });
+        assert!(parse_chapters("Yalnızca tek zaman 1:20 burada").is_empty());
     }
 }

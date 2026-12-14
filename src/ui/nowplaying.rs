@@ -1735,6 +1735,9 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
         }
         None => video_placeholder(ui, picture, track, 0.0),
     }
+    if app.app_mode == super::AppMode::YouTube {
+        super::youtube::handle_watch_shortcuts(app, ui);
+    }
     let stage = named(ui.interact(rect, ui.scope_id().with("video-full-stage"), Sense::click()), if app.playing() { crate::tr!("ui-pause") } else { crate::tr!("ui-play") });
     if stage.double_clicked() {
         // The first of the two clicks paused it, or played it: back as it was.
@@ -1760,6 +1763,9 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
     let busy = on_controls || app.seek_drag.is_some() || egui::Popup::is_any_open(&ctx) || !app.playing();
     let quiet = !busy && now - since > super::pointer_hide::STILL_SECS;
     let shown = theme::anim_bool(&ctx, "video-full-controls", !quiet, 0.25);
+    if app.app_mode == super::AppMode::YouTube {
+        super::youtube::paint_captions(app, ui, picture, if shown > 0.05 { 112.0 } else { 20.0 });
+    }
     if !quiet {
         // To see the pointer has been still long enough.
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -1837,6 +1843,10 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
     // What it plays at: a video may not come as sharp as asked.
     let playing_at = app.video.as_ref().and_then(|(_, p)| p.as_ref()).map(crate::video::Player::height).filter(|&h| h > 0);
     quality_button(app, &mut right, playing_at);
+    if app.app_mode == super::AppMode::YouTube {
+        right.add_space(4.0);
+        super::youtube::cc_menu_button(app, &mut right, ui.scope_id().with("full-cc"));
+    }
 }
 
 /// Full screen fills the screen with the video, or fits it whole. Looks for its bars afresh.

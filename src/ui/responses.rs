@@ -800,6 +800,12 @@ impl App {
                 if let Some(a) = self.artist.as_mut().filter(|a| a.channel_id.as_deref() == Some(&channel_id)) {
                     a.subscribed = now;
                 }
+                if let Some(ch) = self.yt_state.channel.as_mut().filter(|c| c.id == channel_id) {
+                    ch.subscribed = Some(now);
+                }
+                if let Some(wd) = self.yt_state.watch.as_mut().filter(|w| w.video.as_ref().and_then(|v| v.channel_id.as_deref()) == Some(&channel_id)) {
+                    wd.subscribed = Some(now);
+                }
                 // Library › Artists lists it now (or no longer).
                 if ok {
                     self.request_library();
@@ -1074,17 +1080,25 @@ impl App {
                     Err(e) => self.yt_state.search_error = Some(e),
                 }
             }
-            Resp::YtChannel { id, append, res } => {
-                if id != self.yt_state.channel_id {
+            Resp::YtChannel { id, tab, append, res } => {
+                if id != self.yt_state.channel_id || tab != self.yt_state.channel_tab {
                     return;
                 }
                 self.yt_state.channel_loading = false;
                 match res {
-                    Ok(ch) => {
-                        if append && let Some(prev) = &mut self.yt_state.channel && prev.id == id {
+                    Ok(mut ch) => {
+                        if let Some(sub) = ch.subscribed {
+                            ch.subscribed = Some(self.subscriptions.shown(&id, sub, std::time::Instant::now()));
+                        }
+                        if append && let Some(prev) = &mut self.yt_state.channel && prev.id == id && prev.tab == tab {
                             for v in ch.videos {
                                 if !prev.videos.iter().any(|x| x.id == v.id) {
                                     prev.videos.push(v);
+                                }
+                            }
+                            for p in ch.playlists {
+                                if !prev.playlists.iter().any(|x| x.id == p.id) {
+                                    prev.playlists.push(p);
                                 }
                             }
                             prev.continuation = ch.continuation;
@@ -1102,8 +1116,13 @@ impl App {
                 }
                 self.yt_state.watch_loading = false;
                 match res {
-                    Ok(data) => {
+                    Ok(mut data) => {
                         if let Some(v) = &data.video {
+                            if let Some(cid) = v.channel_id.as_deref()
+                                && let Some(sub) = data.subscribed
+                            {
+                                data.subscribed = Some(self.subscriptions.shown(cid, sub, std::time::Instant::now()));
+                            }
                             if let Some(e) = self.queue.entries.iter_mut().find(|e| e.track.id == video_id && (e.track.title == video_id || e.track.artists.is_empty())) {
                                 let updated = v.into_track();
                                 e.track.title = updated.title;
@@ -1115,6 +1134,44 @@ impl App {
                         self.yt_state.watch_error = None;
                     }
                     Err(e) => self.yt_state.watch_error = Some(e),
+                }
+            }
+            Resp::YtCaptions { video_id, res } => {
+                if video_id != self.yt_state.cc_video_id {
+                    return;
+                }
+                match res {
+                    Ok(info) => {
+                        self.yt_state.cc_tracks = info.tracks;
+                        self.yt_state.cc_translation_langs = info.translation_langs;
+                        if self.yt_state.cc_enabled {
+                            super::youtube::activate_preferred_caption(self);
+                        }
+                    }
+                    Err(e) => {
+                        log::debug!("yt captions for {video_id}: {e}");
+                        self.yt_state.cc_loading = false;
+                    }
+                }
+            }
+            Resp::YtCaptionCues { video_id, vss_id, tlang, res } => {
+                if video_id != self.yt_state.cc_video_id {
+                    return;
+                }
+                if self.yt_state.cc_active_vss.as_deref() == Some(vss_id.as_str())
+                    && self.yt_state.cc_active_tlang == tlang
+                {
+                    self.yt_state.cc_loading = false;
+                    match res {
+                        Ok(cues) => self.yt_state.cc_cues = cues,
+                        Err(e) => log::debug!("yt caption cues for {video_id}: {e}"),
+                    }
+                }
+            }
+            Resp::YtWatchLaterAdded { res } => {
+                match res {
+                    Ok(()) => self.toast("Daha Sonra İzle'ye eklendi"),
+                    Err(e) => self.toast(format!("Daha Sonra İzle hatası: {e}")),
                 }
             }
         }

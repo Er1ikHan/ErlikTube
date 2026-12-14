@@ -728,6 +728,18 @@ impl App {
         {
             m.start(from);
         }
+        if self.app_mode == super::AppMode::YouTube {
+            super::youtube::prepare_captions_for(self, &track.id);
+            if matches!(&self.page, super::Page::YtWatch(cur) if cur != &track.id) {
+                self.page = super::Page::YtWatch(track.id.clone());
+                self.yt_state.watch_id = track.id.clone();
+                self.yt_state.watch_loading = true;
+                self.yt_state.watch_error = None;
+                self.yt_state.desc_expanded = false;
+                self.yt_state.last_watch_nav_id = track.id.clone();
+                self.backend.request(Req::YtWatch { video_id: track.id.clone() });
+            }
+        }
         // Background art follows the track; lyrics and segments, what plays.
         self.request_art();
         self.ask_album();
