@@ -1146,11 +1146,19 @@ pub struct App {
     /// The one part of egui's memory that's saved (see `save`).
     zoom: f32,
     app_mode: AppMode,
+    music_queue: Option<ModeQueue>,
+    yt_queue: Option<ModeQueue>,
     /// Always asks at startup: YouTube vs YouTube Music.
     startup_picker_open: bool,
     /// Independent Always-on-Top Pop-Out video window.
     pub(super) pip_popup_open: bool,
     pub(super) yt_state: youtube::YtState,
+}
+
+struct ModeQueue {
+    queue: Queue,
+    source: Option<Target>,
+    list: Option<queue::QueueList>,
 }
 
 /// Longest crossfade offered, in seconds.
@@ -1628,6 +1636,8 @@ impl App {
             zoom: 1.0,
             home_mood: false,
             app_mode: AppMode::Music,
+            music_queue: None,
+            yt_queue: None,
             startup_picker_open: std::env::var_os("YTM_SMOKE").is_none(),
             pip_popup_open: false,
             yt_state: youtube::YtState::load(&get),
@@ -1766,7 +1776,34 @@ impl App {
 
     pub(super) fn switch_mode(&mut self, mode: AppMode) {
         if self.app_mode != mode {
-            self.stop_playback();
+            self.stop_audio_only();
+            let repeat = self.queue.repeat;
+            let outgoing = ModeQueue {
+                queue: std::mem::replace(&mut self.queue, Queue::new(repeat)),
+                source: self.queue_source.take(),
+                list: self.queue_list.take(),
+            };
+            let incoming = match (self.app_mode, mode) {
+                (AppMode::Music, AppMode::YouTube) => {
+                    self.music_queue = Some(outgoing);
+                    self.yt_queue.take()
+                }
+                (AppMode::YouTube, AppMode::Music) => {
+                    self.yt_queue = Some(outgoing);
+                    self.music_queue.take()
+                }
+                _ => Some(outgoing),
+            };
+            if let Some(m) = incoming {
+                self.queue = m.queue;
+                self.queue_source = m.source;
+                self.queue_list = m.list;
+            }
+            if mode == AppMode::Music
+                && let Some(track) = self.current().cloned()
+            {
+                self.hold_at_start(&track);
+            }
         }
         self.app_mode = mode;
         self.np_open = false;
@@ -1938,9 +1975,15 @@ impl App {
             }
             Page::Library(_) if self.logged_in => Some(Req::Library),
             Page::YtHome => {
+                let prev_ids: Vec<String> = self
+                    .yt_state
+                    .home
+                    .as_ref()
+                    .map(|h| h.videos.iter().take(6).map(|v| v.id.clone()).collect())
+                    .unwrap_or_default();
                 self.yt_state.home_loading = true;
                 self.yt_state.home_error = None;
-                Some(Req::YtHome { continuation: None })
+                Some(Req::YtHome { params: self.yt_state.home_chip.clone(), continuation: None, prev_ids })
             }
             Page::YtSubscriptions => {
                 if self.logged_in {

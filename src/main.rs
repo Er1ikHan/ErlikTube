@@ -57,6 +57,7 @@ mod remote;
 mod shader;
 mod sponsorblock;
 mod stream;
+mod stt;
 mod theme;
 mod transfer;
 mod translate;

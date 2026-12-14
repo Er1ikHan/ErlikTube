@@ -68,6 +68,8 @@ impl YtCcColor {
 }
 
 pub struct YtState {
+    pub home_chip: Option<String>,
+    pub shorts_hidden: bool,
     pub home: Option<YtFeedPage>,
     pub home_loading: bool,
     pub home_error: Option<String>,
@@ -126,11 +128,14 @@ pub struct YtState {
     pub cc_active_tlang: Option<String>,
     pub cc_cues: Vec<YtCaptionCue>,
     pub cc_loading: bool,
+    pub cc_ai_status: Option<String>,
 }
 
 impl Default for YtState {
     fn default() -> Self {
         Self {
+            home_chip: None,
+            shorts_hidden: false,
             home: None,
             home_loading: false,
             home_error: None,
@@ -177,6 +182,7 @@ impl Default for YtState {
             cc_active_tlang: None,
             cc_cues: Vec::new(),
             cc_loading: false,
+            cc_ai_status: None,
         }
     }
 }
@@ -246,32 +252,70 @@ pub(super) fn prepare_captions_for(app: &mut App, video_id: &str) {
     app.yt_state.cc_active_tlang = None;
     app.yt_state.cc_cues.clear();
     app.yt_state.cc_loading = false;
+    app.yt_state.cc_ai_status = None;
     app.backend.request(Req::YtCaptions { video_id: video_id.to_owned() });
 }
 
-/// Select the best available track for `cc_pref_lang`/`cc_pref_tlang` and fetch cues.
+pub(super) fn request_ai_captions(app: &mut App, video_id: &str) {
+    if video_id.is_empty() {
+        return;
+    }
+    app.yt_state.cc_enabled = true;
+    app.yt_state.cc_loading = true;
+    app.yt_state.cc_ai_status = Some("AI Türkçe altyazı hazırlanıyor...".to_owned());
+    app.backend.request(Req::YtGenerateAiCaptions {
+        video_id: video_id.to_owned(),
+        start_secs: app.current_at().as_secs() as u32,
+    });
+}
+
+/// Select the best available track for `cc_pref_lang`/`cc_pref_tlang` (auto-translating into
+/// `cc_pref_lang` if native is absent), or automatically start Whisper AI Turkish captions when
+/// YouTube has no caption tracks at all.
 pub(super) fn activate_preferred_caption(app: &mut App) {
     if app.yt_state.cc_tracks.is_empty() {
         app.yt_state.cc_loading = false;
+        let vid = app.yt_state.cc_video_id.clone();
+        if !vid.is_empty() && app.yt_state.cc_enabled && app.yt_state.cc_ai_status.is_none() {
+            request_ai_captions(app, &vid);
+        }
         return;
     }
     let pref = app.yt_state.cc_pref_lang.as_str();
-    let best = app
+    let native_pref = app
         .yt_state
         .cc_tracks
         .iter()
         .find(|t| !t.is_auto && t.language_code.eq_ignore_ascii_case(pref))
-        .or_else(|| app.yt_state.cc_tracks.iter().find(|t| t.language_code.eq_ignore_ascii_case(pref)))
-        .or_else(|| app.yt_state.cc_tracks.iter().find(|t| !t.is_auto && t.language_code.eq_ignore_ascii_case("tr")))
-        .or_else(|| app.yt_state.cc_tracks.iter().find(|t| !t.is_auto))
-        .or_else(|| app.yt_state.cc_tracks.first())
-        .cloned();
-    let Some(track) = best else { return };
+        .or_else(|| app.yt_state.cc_tracks.iter().find(|t| t.language_code.eq_ignore_ascii_case(pref)));
+
+    let (track, auto_translate) = if let Some(t) = native_pref {
+        (t.clone(), None)
+    } else {
+        let best = app
+            .yt_state
+            .cc_tracks
+            .iter()
+            .find(|t| !t.is_auto && t.language_code.eq_ignore_ascii_case("tr"))
+            .or_else(|| app.yt_state.cc_tracks.iter().find(|t| !t.is_auto && t.language_code.eq_ignore_ascii_case("en")))
+            .or_else(|| app.yt_state.cc_tracks.iter().find(|t| !t.is_auto))
+            .or_else(|| app.yt_state.cc_tracks.first())
+            .cloned();
+        let Some(t) = best else { return };
+        let tl = if t.language_code.eq_ignore_ascii_case(pref) {
+            None
+        } else {
+            Some(pref.to_owned())
+        };
+        (t, tl)
+    };
+
     let tlang = app
         .yt_state
         .cc_pref_tlang
         .clone()
-        .filter(|tl| track.is_translatable && !tl.eq_ignore_ascii_case(&track.language_code));
+        .or(auto_translate)
+        .filter(|tl| !tl.eq_ignore_ascii_case(&track.language_code));
     select_caption_track(app, &track, tlang, false);
 }
 
@@ -472,13 +516,29 @@ pub(super) fn cc_menu_button(app: &mut App, ui: &mut Ui, _pop_id: egui::Id) -> b
 
             widgets::menu_divider(ui);
             let tracks = app.yt_state.cc_tracks.clone();
+            if let Some(ai_msg) = &app.yt_state.cc_ai_status {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(ai_msg).font(theme::regular(11.5)).color(theme::RED));
+                });
+                ui.add_space(4.0);
+            }
+            if widgets::menu_action(ui, Some(icon::SPARKLES), "AI ile Türkçe Altyazı Oluştur (Whisper)") {
+                let vid = app.yt_state.cc_video_id.clone();
+                if !vid.is_empty() {
+                    request_ai_captions(app, &vid);
+                }
+            }
+            widgets::menu_divider(ui);
             if tracks.is_empty() {
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new(if app.yt_state.cc_loading {
-                        "Altyazılar yükleniyor…"
+                    RichText::new(if app.yt_state.cc_active_vss.as_deref() == Some("ai-tr") {
+                        "AI Türkçe altyazı aktif"
+                    } else if app.yt_state.cc_loading {
+                        "Altyazılar hazırlanıyor…"
                     } else {
-                        "Bu video için altyazı bulunamadı"
+                        "YouTube altyazısı yok — AI oluşturulabilir"
                     })
                     .font(theme::regular(12.0))
                     .color(theme::text_dim()),
@@ -746,12 +806,30 @@ fn mode_card(ui: &mut Ui, size: Vec2, glyph: char, badge_color: Color32, title: 
 // ------------------------------------------------------------------ Pages
 
 pub(super) fn home(app: &mut App, ui: &mut Ui, _now: f64) {
-    header_bar(ui, "YouTube Ana Sayfa");
-    if ui.button("Yenile").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-        app.yt_state.home_loading = true;
-        app.yt_state.home_error = None;
-        app.backend.request(Req::YtHome { continuation: None });
-    }
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("YouTube Ana Sayfa").font(theme::bold(24.0)).color(theme::text()));
+        ui.add_space(12.0);
+        if widgets::pill(ui, "Yenile", None, false).clicked() {
+            let prev_ids: Vec<String> = app
+                .yt_state
+                .home
+                .as_ref()
+                .map(|h| h.videos.iter().take(6).map(|v| v.id.clone()).collect())
+                .unwrap_or_default();
+            app.yt_state.home_loading = true;
+            app.yt_state.home_error = None;
+            app.backend.request(Req::YtHome {
+                params: app.yt_state.home_chip.clone(),
+                continuation: None,
+                prev_ids,
+            });
+        }
+        if app.yt_state.home_loading && app.yt_state.home.is_some() {
+            ui.add_space(8.0);
+            ui.spinner();
+            ui.label(RichText::new("Yenileniyor…").font(theme::regular(12.5)).color(theme::text_dim()));
+        }
+    });
     ui.add_space(10.0);
 
     if let Some(err) = &app.yt_state.home_error {
@@ -759,18 +837,58 @@ pub(super) fn home(app: &mut App, ui: &mut Ui, _now: f64) {
     }
     let page = app.yt_state.home.clone();
     match page {
-        Some(feed) if !feed.videos.is_empty() => {
-            video_grid(app, ui, &feed.videos);
+        Some(feed) => {
+            if !feed.chips.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    for ch in &feed.chips {
+                        let active = if app.yt_state.home_chip.is_none() {
+                            ch.selected || ch.params.is_none()
+                        } else {
+                            app.yt_state.home_chip.as_deref() == ch.params.as_deref()
+                        };
+                        if widgets::chip(ui, &ch.label, active).clicked() {
+                            app.yt_state.home_chip = ch.params.clone();
+                            app.yt_state.home_loading = true;
+                            app.yt_state.home_error = None;
+                            app.backend.request(Req::YtHome {
+                                params: ch.params.clone(),
+                                continuation: None,
+                                prev_ids: Vec::new(),
+                            });
+                        }
+                    }
+                });
+                ui.add_space(12.0);
+            }
+
+            if feed.videos.is_empty() && feed.shorts.is_empty() {
+                widgets::note(ui, "Gösterilecek video bulunamadı.", theme::regular(14.0), theme::text_dim());
+                return;
+            }
+
+            let split = feed.videos.len().min(8);
+            if split > 0 {
+                video_grid(app, ui, &feed.videos[..split]);
+            }
+            if !feed.shorts.is_empty() {
+                ui.add_space(10.0);
+                shorts_shelf(app, ui, &feed.shorts);
+                ui.add_space(14.0);
+            }
+            if split < feed.videos.len() {
+                video_grid(app, ui, &feed.videos[split..]);
+            }
             if let Some(cont) = feed.continuation {
                 ui.add_space(12.0);
                 if load_more_btn(ui, app.yt_state.home_loading) {
                     app.yt_state.home_loading = true;
-                    app.backend.request(Req::YtHome { continuation: Some(cont) });
+                    app.backend.request(Req::YtHome {
+                        params: app.yt_state.home_chip.clone(),
+                        continuation: Some(cont),
+                        prev_ids: Vec::new(),
+                    });
                 }
             }
-        }
-        Some(_) => {
-            widgets::note(ui, "Gösterilecek video bulunamadı.", theme::regular(14.0), theme::text_dim());
         }
         None if app.yt_state.home_loading => loading_note(ui, "YouTube ana akışı yükleniyor…"),
         None => loading_note(ui, "YouTube ana akışı hazırlanıyor…"),
@@ -798,8 +916,14 @@ pub(super) fn subscriptions(app: &mut App, ui: &mut Ui, _now: f64) {
     }
     let feed = app.yt_state.subscriptions.clone();
     match feed {
-        Some(f) if !f.videos.is_empty() => {
-            video_grid(app, ui, &f.videos);
+        Some(f) if !f.videos.is_empty() || !f.shorts.is_empty() => {
+            if !f.videos.is_empty() {
+                video_grid(app, ui, &f.videos);
+            }
+            if !f.shorts.is_empty() {
+                ui.add_space(10.0);
+                shorts_shelf(app, ui, &f.shorts);
+            }
             if let Some(cont) = f.continuation {
                 ui.add_space(12.0);
                 if load_more_btn(ui, app.yt_state.subs_loading) {
@@ -1015,6 +1139,13 @@ pub(super) fn channel(app: &mut App, ui: &mut Ui, id: &str, _now: f64) {
                     video_grid(app, ui, &ch.videos);
                 } else {
                     widgets::note(ui, "Bu kanalda oynatma listesi bulunamadı.", theme::regular(14.0), theme::text_dim());
+                }
+            } else if current_tab == YtChannelTab::Shorts {
+                let items = if !ch.shorts.is_empty() { &ch.shorts } else { &ch.videos };
+                if items.is_empty() {
+                    widgets::note(ui, "Bu kanalda Shorts bulunamadı.", theme::regular(14.0), theme::text_dim());
+                } else {
+                    shorts_grid(app, ui, items);
                 }
             } else if ch.videos.is_empty() {
                 widgets::note(ui, "Bu sekmede içerik bulunamadı.", theme::regular(14.0), theme::text_dim());
@@ -1879,6 +2010,7 @@ pub(super) fn pip_popup(app: &mut App, ctx: &egui::Context, _now: f64) {
         super::titlebar::resize_edges(&vctx);
         if app.playing() {
             vctx.request_repaint_after(Duration::from_millis(16));
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
     });
 
@@ -1980,6 +2112,88 @@ fn small_row_btn(ui: &mut Ui, rect: Rect, salt: (&str, usize), glyph: char, tip:
     }
     widgets::icon_at(ui, rect.center(), glyph, 13.0, if resp.hovered() { theme::text() } else { theme::text_dim() });
     resp.clicked()
+}
+
+fn shorts_shelf(app: &mut App, ui: &mut Ui, shorts: &[YtVideo]) {
+    let hidden = app.yt_state.shorts_hidden;
+    egui::Frame::new()
+        .fill(theme::glass(0.04))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (b_r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                ui.painter().circle_filled(b_r.center(), 11.0, Color32::from_rgb(255, 28, 48));
+                widgets::icon_at(ui, b_r.center(), icon::PLAY, 11.0, Color32::WHITE);
+                ui.label(RichText::new(format!("Shorts ({})", shorts.len())).font(theme::bold(17.0)).color(theme::text()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::chip(ui, if hidden { "Göster" } else { "Gizle" }, false).clicked() {
+                        app.yt_state.shorts_hidden = !hidden;
+                    }
+                });
+            });
+            if !hidden {
+                ui.add_space(10.0);
+                egui::ScrollArea::horizontal().id_salt("yt-shorts-shelf").show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
+                        for v in shorts {
+                            short_card(app, ui, v, shorts, 152.0);
+                        }
+                    });
+                });
+            }
+        });
+}
+
+fn shorts_grid(app: &mut App, ui: &mut Ui, shorts: &[YtVideo]) {
+    let avail = ui.available_width().max(220.0);
+    let cols = ((avail + 14.0) / 184.0).floor().clamp(2.0, 7.0) as usize;
+    let gap = 14.0;
+    let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).clamp(130.0, 210.0);
+    for chunk in shorts.chunks(cols) {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for v in chunk {
+                short_card(app, ui, v, shorts, card_w);
+            }
+        });
+        ui.add_space(12.0);
+    }
+}
+
+fn short_card(app: &mut App, ui: &mut Ui, v: &YtVideo, list: &[YtVideo], card_w: f32) {
+    let thumb_h = card_w * 16.0 / 9.0;
+    let card_h = thumb_h + 44.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hov = ui.rect_contains_pointer(rect);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("sh"), hov, 0.14);
+    if h > 0.0 {
+        ui.painter().rect_filled(rect.expand(4.0), CornerRadius::same(12), theme::glass(0.06 * h));
+    }
+
+    let thumb_r = Rect::from_min_size(rect.min, vec2(card_w, thumb_h));
+    let thumb_url = v.thumbs.last().map(|t| t.url.clone()).filter(|u| !u.is_empty()).unwrap_or_else(|| {
+        format!("https://i.ytimg.com/vi/{}/oardefault.jpg", v.id)
+    });
+    paint_thumb_16_9(ui, thumb_r, &thumb_url, 12.0);
+    if h > 0.05 {
+        ui.painter().circle_filled(thumb_r.center(), 18.0, theme::shade(0.65 * h));
+        widgets::icon_at(ui, thumb_r.center(), icon::PLAY, 17.0, Color32::from_rgba_unmultiplied(255, 255, 255, (240.0 * h) as u8));
+    }
+    let mut quick_clicked = false;
+    if hov {
+        quick_clicked |= paint_thumb_quick_actions(app, ui, thumb_r, v);
+    }
+    widgets::text_at_elided(ui, pos2(rect.left() + 2.0, thumb_r.bottom() + 6.0), &v.title, theme::semibold(12.5), theme::text(), card_w - 4.0);
+    if let Some(views) = &v.views {
+        widgets::text_at_elided(ui, pos2(rect.left() + 2.0, thumb_r.bottom() + 24.0), views, theme::regular(11.0), theme::text_dim(), card_w - 4.0);
+    }
+    video_context_menu(app, ui, &resp, v);
+    if !quick_clicked && resp.clicked() {
+        play_yt_video(app, v.clone(), list);
+    }
 }
 
 fn video_grid(app: &mut App, ui: &mut Ui, videos: &[YtVideo]) {

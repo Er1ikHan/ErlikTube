@@ -403,6 +403,9 @@ impl App {
     /// whenever its window comes back into focus with nothing playing, so a song
     /// started on the phone is here to carry on with.
     pub(super) fn sync_server_queue(&mut self, refocused: bool, now: f64) {
+        if self.app_mode != super::AppMode::Music {
+            return;
+        }
         if self.playing() {
             self.listened_at = crate::unix_secs();
         }
@@ -417,6 +420,9 @@ impl App {
     /// Take up what another device was playing, paused at its start like a restored
     /// session, when it played there after anything played here.
     pub(super) fn adopt_server_queue(&mut self, q: crate::ytm::ServerQueue) {
+        if self.app_mode != super::AppMode::Music {
+            return;
+        }
         let Some(track) = q.tracks.get(q.index).cloned() else { return };
         let idle = !self.playing() && !self.buffering && !self.jam.active();
         // A minute's slack: this app's own plays reach that queue too.
@@ -442,7 +448,7 @@ impl App {
 
     /// `track` (the current one) waits at its start, paused, without loading audio: Play
     /// starts it as a new play.
-    fn hold_at_start(&mut self, track: &Track) {
+    pub(super) fn hold_at_start(&mut self, track: &Track) {
         self.audio.status.duration_ms.store(track.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
         self.audio.status.position_ms.store(0, Ordering::Relaxed);
         self.resume_at = Some(Duration::ZERO);
@@ -500,17 +506,35 @@ impl App {
     }
 
     pub(super) fn session_json(&self) -> Option<String> {
-        let (queue, index) = self.queue.saved()?;
+        let (queue, index, pos_ms, dur_ms, list) = if self.app_mode == super::AppMode::YouTube {
+            let saved_music = self.music_queue.as_ref()?;
+            let (q, idx) = saved_music.queue.saved()?;
+            return serde_json::to_string(&Session {
+                queue: q,
+                index: idx,
+                unshuffled: saved_music.queue.saved_order(),
+                mixed: saved_music.queue.saved_mixed(),
+                position_ms: 0,
+                duration_ms: 0,
+                listened_at: self.listened_at,
+                playing_as: None,
+                list: saved_music.list.clone(),
+            })
+            .ok();
+        } else {
+            let (q, idx) = self.queue.saved()?;
+            (q, idx, self.audio.status.position().as_millis() as u64, self.audio.status.duration_ms.load(Ordering::Relaxed), self.queue_list.clone())
+        };
         serde_json::to_string(&Session {
             queue,
             index,
             unshuffled: self.queue.saved_order(),
             mixed: self.queue.saved_mixed(),
-            position_ms: self.audio.status.position().as_millis() as u64,
-            duration_ms: self.audio.status.duration_ms.load(Ordering::Relaxed),
+            position_ms: pos_ms,
+            duration_ms: dur_ms,
             listened_at: if self.playing() { crate::unix_secs() } else { self.listened_at },
             playing_as: self.playing_as().cloned(),
-            list: self.queue_list.clone(),
+            list,
         })
         .ok()
     }
@@ -858,9 +882,27 @@ impl App {
     }
 
     /// Keep the queue topped up so autoplay never stalls at the end; a playlist still
-    /// coming in goes first.
+    /// coming in goes first. YouTube mode tops up from related videos instead of YTM Radio.
     pub(super) fn top_up(&mut self) {
-        if self.autoplay && self.radio_pending.is_none() && !self.jam.guest() && self.queue.fill.is_none() && self.queue.at_end() && self.queue.repeat != Repeat::All
+        if !self.autoplay || self.jam.guest() || self.queue.fill.is_some() || !self.queue.at_end() || self.queue.repeat == Repeat::All {
+            return;
+        }
+        if self.app_mode == super::AppMode::YouTube {
+            if let Some(wd) = &self.yt_state.watch {
+                let mut added = 0;
+                for v in &wd.related {
+                    if !self.queue.entries.iter().any(|e| e.track.id == v.id) {
+                        self.queue.enqueue(super::queue::Entry::from(v.into_track()));
+                        added += 1;
+                        if added >= 5 {
+                            break;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if self.radio_pending.is_none()
             && let Some(t) = self.current().cloned()
         {
             self.ask_radio(t, None);
@@ -872,23 +914,22 @@ impl App {
         self.audio.set_eq(self.eq_on, &self.eq_gains, self.eq_no_clip);
     }
 
-    /// Every frame: a jam starting or ending changes it too. Normal in a jam, where
-    /// everyone hears the same song at the same moment (and no reverb, which is only
-    /// for here: downloads don't get it either). Fast with the pitch kept, the
-    /// transpose can only go so low; it's held there, so what's shown is what's heard.
-    /// Cleanly stop audio/video playback and clear the current queue (used on mode switch
-    /// or closing YouTube mini bar).
-    pub(super) fn stop_playback(&mut self) {
+    /// Stop audio/video output and drop pending stream/radio state without erasing `self.queue`.
+    pub(super) fn stop_audio_only(&mut self) {
         self.audio.send(crate::audio::AudioCmd::Stop);
         self.generation = self.alloc_generation();
         self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
-        self.queue = super::queue::Queue::new(self.queue.repeat);
         self.buffering = false;
         self.resume_at = None;
         self.resume_on_open_pending = false;
         self.playing_as = None;
         self.left_from = None;
         self.ended = false;
+        self.staged = None;
+        self.radio_pending = None;
+        self.radio_top_up = None;
+        self.play_pending = None;
+        self.queue_pending.clear();
         self.video = None;
         self.video_frame = None;
         self.glow = None;
@@ -898,6 +939,12 @@ impl App {
             d.set(None);
         }
         self.discord_sent = None;
+    }
+
+    /// Cleanly stop audio/video playback and clear the current queue (closing YouTube mini bar).
+    pub(super) fn stop_playback(&mut self) {
+        self.stop_audio_only();
+        self.queue = super::queue::Queue::new(self.queue.repeat);
     }
 
     pub(super) fn sync_tempo(&mut self) {

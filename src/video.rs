@@ -491,6 +491,12 @@ pub struct Player {
     height: u32,
 }
 
+/// The clock video aligns with: heard audio (smooth position minus speaker latency).
+#[inline]
+fn video_clock(status: &AudioStatus) -> f64 {
+    status.position_smooth().saturating_sub(status.lyric_latency()).as_secs_f64()
+}
+
 impl Player {
     pub fn start(stream: VideoStream, http: reqwest::Client, status: Arc<AudioStatus>) -> Self {
         let height = stream.height;
@@ -515,7 +521,7 @@ impl Player {
 
     /// The frame to show now, if a newer one than the last is due.
     pub fn take_due(&self) -> Option<Frame> {
-        let now = self.status.position_smooth().as_secs_f64();
+        let now = video_clock(&self.status);
         let mut frames = self.shared.frames.lock().unwrap();
         let mut due = None;
         while frames.front().is_some_and(|f| f.pts <= now) {
@@ -565,15 +571,44 @@ impl Ord for Pts {
 
 /// The picture in `colors`. Not openh264's own `write_rgba8`, which takes every stream for
 /// full range and BT.601: on YouTube's that lifts black to grey.
+/// Processes 2x2 pixel blocks per chroma sample to minimize CPU overhead at 1080p.
 fn to_image(yuv: &openh264::decoder::DecodedYUV, colors: Colors) -> egui::ColorImage {
     let (w, h) = yuv.dimensions();
     let (ys, us, vs) = yuv.strides();
     let (y, u, v) = (yuv.y(), yuv.u(), yuv.v());
     let m = colors.to_rgb();
-    let mut pixels = Vec::with_capacity(w * h);
-    for row in 0..h {
-        let (yr, ur, vr) = (&y[row * ys..], &u[row / 2 * us..], &v[row / 2 * vs..]);
-        pixels.extend((0..w).map(|x| m.rgb(yr[x] as i32, ur[x / 2], vr[x / 2])));
+    let mut pixels = vec![egui::Color32::BLACK; w * h];
+    let mut row = 0;
+    while row + 1 < h {
+        let crow = row >> 1;
+        let (yr0, yr1) = (&y[row * ys..], &y[(row + 1) * ys..]);
+        let (ur, vr) = (&u[crow * us..], &v[crow * vs..]);
+        let (out0, out1) = pixels[row * w..(row + 2) * w].split_at_mut(w);
+        let mut x = 0;
+        while x + 1 < w {
+            let cx = x >> 1;
+            let (u_val, v_val) = (ur[cx], vr[cx]);
+            out0[x] = m.rgb(yr0[x] as i32, u_val, v_val);
+            out0[x + 1] = m.rgb(yr0[x + 1] as i32, u_val, v_val);
+            out1[x] = m.rgb(yr1[x] as i32, u_val, v_val);
+            out1[x + 1] = m.rgb(yr1[x + 1] as i32, u_val, v_val);
+            x += 2;
+        }
+        if x < w {
+            let cx = x >> 1;
+            let (u_val, v_val) = (ur[cx], vr[cx]);
+            out0[x] = m.rgb(yr0[x] as i32, u_val, v_val);
+            out1[x] = m.rgb(yr1[x] as i32, u_val, v_val);
+        }
+        row += 2;
+    }
+    if row < h {
+        let crow = row >> 1;
+        let (yr, ur, vr) = (&y[row * ys..], &u[crow * us..], &v[crow * vs..]);
+        let out = &mut pixels[row * w..(row + 1) * w];
+        for x in 0..w {
+            out[x] = m.rgb(yr[x] as i32, ur[x >> 1], vr[x >> 1]);
+        }
     }
     egui::ColorImage { size: [w, h], source_size: egui::vec2(w as f32, h as f32), pixels }
 }
@@ -592,28 +627,30 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
     log::info!("video: {}x{}, {} fragments", stream.width, stream.height, fragments.len());
 
     let mut decoder = new_decoder(&track)?;
-    let mut next = fragment_at(&fragments, status.position_smooth().as_secs_f64());
+    let mut next = fragment_at(&fragments, video_clock(status));
     let mut pending: BinaryHeap<Pts> = BinaryHeap::new();
     // The last frame out of the decoder: with none waiting to show, where the picture is.
     let mut last_out = fragments[next].start;
     // Where to start over, from deeper in.
     let mut restart = None;
+    let mut consecutive_late: u32 = 0;
     // Since starting or starting over, until there's a picture: for the log.
     let mut waiting_since = Some((std::time::Instant::now(), fragments[next].start));
     // The earliest frame still to show.
     let showing_from = |last_out: f64| shared.frames.lock().unwrap().front().map_or(last_out, |f| f.pts);
     'play: while !shared.stop.load(Ordering::Relaxed) {
-        let clock = status.position_smooth().as_secs_f64();
+        let clock = video_clock(status);
         if let Some(at) = restart.take().or_else(|| seek_target(&fragments, next, clock, showing_from(last_out))) {
             next = at;
             last_out = fragments[at].start;
+            consecutive_late = 0;
             waiting_since = Some((std::time::Instant::now(), clock));
             decoder = new_decoder(&track)?;
             pending.clear();
             shared.frames.lock().unwrap().clear();
         }
         if shared.frames.lock().unwrap().len() >= READY || next >= fragments.len() {
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(Duration::from_millis(12));
             continue;
         }
         let f = fragments[next];
@@ -627,7 +664,7 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
             while let Some(sample) = samples.get(done).filter(|s| s.at + s.size <= bytes.len()) {
                 done += 1;
                 let data = &bytes[sample.at..sample.at + sample.size];
-                let clock = status.position_smooth().as_secs_f64();
+                let clock = video_clock(status);
                 // Skipped through: on from the fragment the clock is in.
                 if let Some(at) = seek_target(&fragments, next - 1, clock, showing_from(last_out)) {
                     restart = Some(at);
@@ -638,20 +675,35 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
                 if sample.pts < clock - LATE && disposable(data, track.nal_len) {
                     continue;
                 }
+                let Ok(decoded) = decoder.decode(&annex_b(data, track.nal_len)) else { continue };
                 pending.push(Pts(sample.pts));
-                let Ok(Some(yuv)) = decoder.decode(&annex_b(data, track.nal_len)) else { continue };
+                while pending.len() > 8 {
+                    pending.pop();
+                }
+                let Some(yuv) = decoded else { continue };
                 let Some(Pts(pts)) = pending.pop() else { continue };
                 last_out = pts;
                 if pts < clock - LATE {
+                    if pts < clock - 0.35 {
+                        consecutive_late += 1;
+                        if consecutive_late >= 8 {
+                            let target = fragment_at(&fragments, clock);
+                            if target >= next || next - target <= 1 {
+                                restart = Some(target);
+                                continue 'play;
+                            }
+                        }
+                    }
                     continue;
                 }
+                consecutive_late = 0;
                 let frame = Frame { pts, image: to_image(&yuv, track.colors) };
                 // Paused, or decoding ahead: wait with this frame for room.
                 loop {
                     if shared.stop.load(Ordering::Relaxed) {
                         break 'play;
                     }
-                    let now = status.position_smooth().as_secs_f64();
+                    let now = video_clock(status);
                     if let Some(at) = seek_target(&fragments, next - 1, now, showing_from(pts).min(pts)) {
                         restart = Some(at);
                         continue 'play;
@@ -659,7 +711,7 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
                     if shared.frames.lock().unwrap().len() < READY {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(Duration::from_millis(8));
                 }
                 shared.frames.lock().unwrap().push_back(frame);
                 if let Some((since, from)) = waiting_since.take() {

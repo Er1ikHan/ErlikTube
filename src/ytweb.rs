@@ -8,11 +8,14 @@
 //! unchanged.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::model::{Link, Thumb, Track};
+use crate::translate::Client as TranslateClient;
 use crate::webmusic;
 use crate::ytmapi::Api;
 
@@ -126,9 +129,18 @@ pub struct YtPlaylistItem {
     pub count: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YtHomeChip {
+    pub label: String,
+    pub params: Option<String>,
+    pub selected: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct YtFeedPage {
     pub videos: Vec<YtVideo>,
+    pub shorts: Vec<YtVideo>,
+    pub chips: Vec<YtHomeChip>,
     pub continuation: Option<String>,
 }
 
@@ -183,6 +195,7 @@ pub struct YtChannelPage {
     pub avatar: Option<String>,
     pub banner: Option<String>,
     pub videos: Vec<YtVideo>,
+    pub shorts: Vec<YtVideo>,
     pub playlists: Vec<YtPlaylistItem>,
     pub continuation: Option<String>,
 }
@@ -215,7 +228,7 @@ pub struct YtCaptionsInfo {
     pub translation_langs: Vec<YtTranslationLang>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct YtCaptionCue {
     pub start_ms: u64,
     pub end_ms: u64,
@@ -286,15 +299,36 @@ async fn post(api: &Api, endpoint: &str, mut body: Value, use_auth: bool) -> any
     Ok(resp.json().await?)
 }
 
-pub async fn home(api: &Api, continuation: Option<&str>) -> anyhow::Result<YtFeedPage> {
-    let body = match continuation {
-        Some(c) => json!({ "continuation": c }),
-        None => json!({ "browseId": "FEwhat_to_watch" }),
+pub async fn home(api: &Api, params: Option<&str>, continuation: Option<&str>, prev_ids: &[String]) -> anyhow::Result<YtFeedPage> {
+    let body = match (continuation, params) {
+        (Some(c), _) => json!({ "continuation": c }),
+        (None, Some(p)) if !p.is_empty() => json!({ "browseId": "FEwhat_to_watch", "params": p }),
+        (None, _) => json!({ "browseId": "FEwhat_to_watch" }),
     };
     let v = post(api, "browse", body, true).await?;
     let mut feed = parse_feed(&v);
+    if continuation.is_none() && !prev_ids.is_empty() {
+        let top: Vec<&str> = feed.videos.iter().take(4).map(|x| x.id.as_str()).collect();
+        let same_top = !top.is_empty() && top.iter().all(|id| prev_ids.iter().any(|p| p == id));
+        if same_top && let Some(next_tok) = feed.continuation.take() {
+            if let Ok(v2) = post(api, "browse", json!({ "continuation": next_tok }), true).await {
+                let mut f2 = parse_feed(&v2);
+                if !f2.videos.is_empty() {
+                    if f2.chips.is_empty() {
+                        f2.chips = feed.chips;
+                    }
+                    if f2.shorts.is_empty() {
+                        f2.shorts = feed.shorts;
+                    }
+                    feed = f2;
+                } else {
+                    feed.continuation = f2.continuation;
+                }
+            }
+        }
+    }
     // Anonymous FEwhat_to_watch has no watch history and returns empty: fall back to popular videos.
-    if continuation.is_none() && feed.videos.is_empty() {
+    if continuation.is_none() && feed.videos.is_empty() && params.is_none() {
         let q = if api.locale().gl.eq_ignore_ascii_case("TR") { "trend videolar" } else { "popular videos" };
         if let Ok(sr) = search(api, q, YtSearchFilter::Videos, None).await {
             feed.videos = sr.videos;
@@ -439,10 +473,71 @@ pub async fn caption_tracks(api: &Api, video_id: &str) -> anyhow::Result<YtCapti
         }
     }
 
+    if info.tracks.is_empty() {
+        let watch_url = format!("{ORIGIN}/watch?v={video_id}&hl=tr");
+        let mut req = http
+            .get(&watch_url)
+            .header("User-Agent", webmusic::UA)
+            .timeout(Duration::from_secs(10));
+        if let Some(s) = api.account() {
+            if let Ok(signed) = s.sign(req.try_clone().unwrap_or_else(|| http.get(&watch_url)), ORIGIN) {
+                req = signed;
+            }
+        } else {
+            req = req.header("Cookie", CONSENT);
+        }
+        if let Ok(r) = req.send().await && r.status().is_success() {
+            if let Ok(html) = r.text().await {
+                if let Some(v) = extract_initial_player_response(&html) {
+                    let web_html = parse_captions_info(&v);
+                    if !web_html.tracks.is_empty() {
+                        info = web_html;
+                    }
+                }
+            }
+        }
+    }
+
     if info.translation_langs.is_empty() && !info.tracks.is_empty() {
         info.translation_langs = default_translation_langs();
     }
     Ok(info)
+}
+
+fn extract_initial_player_response(html: &str) -> Option<Value> {
+    let marker = "ytInitialPlayerResponse = ";
+    let idx = html.find(marker)? + marker.len();
+    let tail = &html[idx..];
+    let mut de = serde_json::Deserializer::from_str(tail);
+    Value::deserialize(&mut de).ok()
+}
+
+pub async fn translate_cues_to_tr(
+    http: &reqwest::Client,
+    data_dir: &Path,
+    cache_key: &str,
+    mut cues: Vec<YtCaptionCue>,
+    source_lang: Option<&str>,
+) -> Vec<YtCaptionCue> {
+    if cues.is_empty() || source_lang.is_some_and(|l| l.eq_ignore_ascii_case("tr")) {
+        return cues;
+    }
+    let client = TranslateClient::new(http.clone(), data_dir);
+    let mut i = 0;
+    while i < cues.len() {
+        let end = (i + 80).min(cues.len());
+        let slice = &mut cues[i..end];
+        let lines: Vec<String> = slice.iter().map(|c| c.text.clone()).collect();
+        if let Some(extras) = client.extras(&format!("{cache_key}_{i}"), &lines, source_lang, "tr").await {
+            for (cue, tr) in slice.iter_mut().zip(extras.trans) {
+                if let Some(t) = tr.filter(|s| !s.trim().is_empty()) {
+                    cue.text = t;
+                }
+            }
+        }
+        i = end;
+    }
+    cues
 }
 
 pub async fn fetch_caption_cues(base_url: &str, tlang: Option<&str>) -> anyhow::Result<Vec<YtCaptionCue>> {
@@ -741,14 +836,59 @@ fn video_from_shorts_lockup(s: &Value) -> Option<YtVideo> {
     })
 }
 
-fn walk_feed(v: &Value, videos: &mut Vec<YtVideo>, seen: &mut HashSet<String>, cont: &mut Option<String>) {
+fn is_shorts_renderer(v: &Value) -> bool {
+    if !v["navigationEndpoint"]["reelWatchEndpoint"].is_null() {
+        return true;
+    }
+    if let Some(style) = v["overlayTimeStatus"]["style"].as_str()
+        && style.eq_ignore_ascii_case("SHORTS")
+    {
+        return true;
+    }
+    if let Some(dur) = non_empty_text(&v["lengthText"])
+        && dur.eq_ignore_ascii_case("SHORTS")
+    {
+        return true;
+    }
+    false
+}
+
+fn is_shorts_lockup(l: &Value) -> bool {
+    !l["rendererContext"]["commandContext"]["onTap"]["innertubeCommand"]["reelWatchEndpoint"].is_null()
+        || l["contentImage"]["thumbnailViewModel"]["overlays"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter().any(|ov| {
+                    ov["thumbnailBottomOverlayViewModel"]["badges"]
+                        .as_array()
+                        .is_some_and(|b| b.iter().any(|x| text_of(&x["thumbnailBadgeViewModel"]["text"]).eq_ignore_ascii_case("SHORTS")))
+                })
+            })
+}
+
+fn walk_feed(v: &Value, videos: &mut Vec<YtVideo>, shorts: &mut Vec<YtVideo>, seen: &mut HashSet<String>, cont: &mut Option<String>) {
     match v {
         Value::Object(map) => {
-            for key in ["videoRenderer", "gridVideoRenderer", "compactVideoRenderer", "playlistVideoRenderer", "reelItemRenderer"] {
+            if let Some(r) = map.get("reelItemRenderer") {
+                if let Some(mut vid) = video_from_renderer(r) {
+                    if vid.duration.is_none() {
+                        vid.duration = Some("Shorts".to_owned());
+                    }
+                    if seen.insert(vid.id.clone()) {
+                        shorts.push(vid);
+                    }
+                }
+                return;
+            }
+            for key in ["videoRenderer", "gridVideoRenderer", "compactVideoRenderer", "playlistVideoRenderer"] {
                 if let Some(r) = map.get(key) {
                     if let Some(vid) = video_from_renderer(r) {
                         if seen.insert(vid.id.clone()) {
-                            videos.push(vid);
+                            if is_shorts_renderer(r) {
+                                shorts.push(vid);
+                            } else {
+                                videos.push(vid);
+                            }
                         }
                     }
                     return;
@@ -757,7 +897,7 @@ fn walk_feed(v: &Value, videos: &mut Vec<YtVideo>, seen: &mut HashSet<String>, c
             if let Some(s) = map.get("shortsLockupViewModel") {
                 if let Some(vid) = video_from_shorts_lockup(s) {
                     if seen.insert(vid.id.clone()) {
-                        videos.push(vid);
+                        shorts.push(vid);
                     }
                 }
                 return;
@@ -765,7 +905,11 @@ fn walk_feed(v: &Value, videos: &mut Vec<YtVideo>, seen: &mut HashSet<String>, c
             if let Some(l) = map.get("lockupViewModel") {
                 if let Some(vid) = video_from_lockup(l) {
                     if seen.insert(vid.id.clone()) {
-                        videos.push(vid);
+                        if is_shorts_lockup(l) {
+                            shorts.push(vid);
+                        } else {
+                            videos.push(vid);
+                        }
                     }
                 }
             }
@@ -783,12 +927,46 @@ fn walk_feed(v: &Value, videos: &mut Vec<YtVideo>, seen: &mut HashSet<String>, c
                 }
             }
             for child in map.values() {
-                walk_feed(child, videos, seen, cont);
+                walk_feed(child, videos, shorts, seen, cont);
             }
         }
         Value::Array(arr) => {
             for child in arr {
-                walk_feed(child, videos, seen, cont);
+                walk_feed(child, videos, shorts, seen, cont);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_chips(v: &Value, chips: &mut Vec<YtHomeChip>) {
+    match v {
+        Value::Object(map) => {
+            if let Some(bar) = map.get("feedFilterChipBarRenderer") {
+                if let Some(arr) = bar["contents"].as_array() {
+                    for item in arr {
+                        let c = &item["chipCloudChipRenderer"];
+                        if c.is_null() {
+                            continue;
+                        }
+                        let Some(label) = non_empty_text(&c["text"]) else { continue };
+                        let params = c["navigationEndpoint"]["continuationCommand"]["token"]
+                            .as_str()
+                            .or_else(|| c["navigationEndpoint"]["browseEndpoint"]["params"].as_str())
+                            .map(str::to_owned);
+                        let selected = c["isSelected"].as_bool().unwrap_or(false);
+                        chips.push(YtHomeChip { label, params, selected });
+                    }
+                }
+                return;
+            }
+            for child in map.values() {
+                collect_chips(child, chips);
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                collect_chips(child, chips);
             }
         }
         _ => {}
@@ -798,7 +976,8 @@ fn walk_feed(v: &Value, videos: &mut Vec<YtVideo>, seen: &mut HashSet<String>, c
 fn parse_feed(v: &Value) -> YtFeedPage {
     let mut out = YtFeedPage::default();
     let mut seen = HashSet::new();
-    walk_feed(v, &mut out.videos, &mut seen, &mut out.continuation);
+    walk_feed(v, &mut out.videos, &mut out.shorts, &mut seen, &mut out.continuation);
+    collect_chips(v, &mut out.chips);
     out
 }
 
@@ -975,6 +1154,7 @@ fn parse_channel(channel_id: &str, tab: YtChannelTab, v: &Value) -> YtChannelPag
         avatar,
         banner,
         videos: feed.videos,
+        shorts: feed.shorts,
         playlists,
         continuation: feed.continuation,
     }
@@ -1069,7 +1249,8 @@ fn parse_watch_next(video_id: &str, v: &Value) -> YtWatchData {
     let mut seen = HashSet::new();
     seen.insert(video_id.to_owned());
     let mut cont = None;
-    walk_feed(&results["secondaryResults"]["secondaryResults"], &mut data.related, &mut seen, &mut cont);
+    let mut ignored_shorts = Vec::new();
+    walk_feed(&results["secondaryResults"]["secondaryResults"], &mut data.related, &mut ignored_shorts, &mut seen, &mut cont);
     data
 }
 
@@ -1449,5 +1630,55 @@ mod tests {
         assert_eq!(chapters[1], YtChapter { start_secs: 85, title: "Ana Bölüm".into() });
         assert_eq!(chapters[2], YtChapter { start_secs: 3723, title: "Final".into() });
         assert!(parse_chapters("Yalnızca tek zaman 1:20 burada").is_empty());
+    }
+
+    #[test]
+    fn separates_shorts_and_parses_home_chips() {
+        let sample = json!({
+            "header": {
+                "feedFilterChipBarRenderer": {
+                    "contents": [
+                        { "chipCloudChipRenderer": { "text": { "simpleText": "Tümü" }, "isSelected": true } },
+                        { "chipCloudChipRenderer": { "text": { "simpleText": "Oyun" }, "navigationEndpoint": { "browseEndpoint": { "params": "EG_OYUN" } } } }
+                    ]
+                }
+            },
+            "contents": {
+                "richGridRenderer": {
+                    "contents": [
+                        {
+                            "richItemRenderer": {
+                                "content": {
+                                    "videoRenderer": {
+                                        "videoId": "dQw4w9WgXcQ",
+                                        "title": { "runs": [{ "text": "Normal Video" }] },
+                                        "lengthText": { "simpleText": "3:33" }
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "richItemRenderer": {
+                                "content": {
+                                    "shortsLockupViewModel": {
+                                        "entityId": "shorts-shelf-item-9bZkp7q19f0",
+                                        "overlayMetadata": { "primaryText": { "content": "Short Clip" }, "secondaryText": { "content": "1.2M" } }
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        let feed = parse_feed(&sample);
+        assert_eq!(feed.videos.len(), 1);
+        assert_eq!(feed.videos[0].id, "dQw4w9WgXcQ");
+        assert_eq!(feed.shorts.len(), 1);
+        assert_eq!(feed.shorts[0].id, "9bZkp7q19f0");
+        assert_eq!(feed.chips.len(), 2);
+        assert_eq!(feed.chips[0].label, "Tümü");
+        assert!(feed.chips[0].selected);
+        assert_eq!(feed.chips[1].params.as_deref(), Some("EG_OYUN"));
     }
 }

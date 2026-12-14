@@ -186,7 +186,7 @@ pub enum Req {
     Logout,
     /// Whether YouTube Music can be reached now, asked while a page says it can't (#366).
     Reachable,
-    YtHome { continuation: Option<String> },
+    YtHome { params: Option<String>, continuation: Option<String>, prev_ids: Vec<String> },
     YtSubscriptions { continuation: Option<String> },
     YtLibrary { kind: crate::ytweb::YtLibKind, continuation: Option<String> },
     YtSearch { query: String, filter: crate::ytweb::YtSearchFilter, continuation: Option<String> },
@@ -194,6 +194,7 @@ pub enum Req {
     YtWatch { video_id: String },
     YtCaptions { video_id: String },
     YtCaptionCues { video_id: String, vss_id: String, base_url: String, tlang: Option<String> },
+    YtGenerateAiCaptions { video_id: String, start_secs: u32 },
     YtWatchLaterAdd { video_id: String },
 }
 
@@ -264,14 +265,14 @@ impl Req {
             Req::YtSearch { .. } => "YouTube Arama",
             Req::YtChannel { .. } => "YouTube Kanalı",
             Req::YtWatch { .. } => "YouTube İzle",
-            Req::YtCaptions { .. } | Req::YtCaptionCues { .. } => "YouTube Altyazılar",
+            Req::YtCaptions { .. } | Req::YtCaptionCues { .. } | Req::YtGenerateAiCaptions { .. } => "YouTube Altyazılar",
             Req::YtWatchLaterAdd { .. } => "Daha Sonra İzle",
         }
     }
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::Lyrics { .. } | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::KeptListed { .. } | Req::SongAlbum(_) | Req::YtWatch { .. } | Req::YtCaptions { .. } | Req::YtCaptionCues { .. })
+        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::Lyrics { .. } | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::KeptListed { .. } | Req::SongAlbum(_) | Req::YtWatch { .. } | Req::YtCaptions { .. } | Req::YtCaptionCues { .. } | Req::YtGenerateAiCaptions { .. })
     }
 }
 
@@ -741,7 +742,7 @@ pub enum Resp {
     LoadFailed { load: u64, failed: Box<Resp> },
     /// `Req::Reachable`'s answer.
     Reachable(bool),
-    YtHome { append: bool, res: Result<crate::ytweb::YtFeedPage, String> },
+    YtHome { append: bool, refreshed: bool, res: Result<crate::ytweb::YtFeedPage, String> },
     YtSubscriptions { append: bool, res: Result<crate::ytweb::YtFeedPage, String> },
     YtLibrary { kind: crate::ytweb::YtLibKind, append: bool, res: Result<crate::ytweb::YtFeedPage, String> },
     YtPlaylists { res: Result<Vec<crate::ytweb::YtPlaylistItem>, String> },
@@ -750,6 +751,7 @@ pub enum Resp {
     YtWatch { video_id: String, res: Result<crate::ytweb::YtWatchData, String> },
     YtCaptions { video_id: String, res: Result<crate::ytweb::YtCaptionsInfo, String> },
     YtCaptionCues { video_id: String, vss_id: String, tlang: Option<String>, res: Result<Vec<crate::ytweb::YtCaptionCue>, String> },
+    YtAiCaptionsStatus { video_id: String, status: Option<String>, cues: Option<Vec<crate::ytweb::YtCaptionCue>>, done: bool },
     YtWatchLaterAdded { res: Result<(), String> },
 }
 
@@ -1374,6 +1376,7 @@ pub struct Backend {
     /// Albums and playlists being downloaded.
     batch: Arc<std::sync::Mutex<DownloadQueue>>,
     new_playlists: Arc<NewPlaylists>,
+    stt_cancel: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
 }
 
 impl Backend {
@@ -1401,7 +1404,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), refusals: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), refusals: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), stt_cancel: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -2329,10 +2332,11 @@ impl Backend {
                     Resp::LoggedIn(false)
                 }
                 Req::Reachable => Resp::Reachable(ytmapi::reachable(&self.http()).await),
-                Req::YtHome { continuation } => {
+                Req::YtHome { params, continuation, prev_ids } => {
                     let append = continuation.is_some();
-                    let res = crate::ytweb::home(api, continuation.as_deref()).await.map_err(|e| format!("{e:#}"));
-                    Resp::YtHome { append, res }
+                    let refreshed = continuation.is_none() && !prev_ids.is_empty();
+                    let res = crate::ytweb::home(api, params.as_deref(), continuation.as_deref(), &prev_ids).await.map_err(|e| format!("{e:#}"));
+                    Resp::YtHome { append, refreshed, res }
                 }
                 Req::YtSubscriptions { continuation } => {
                     let append = continuation.is_some();
@@ -2380,8 +2384,53 @@ impl Backend {
                     Resp::YtCaptions { video_id, res }
                 }
                 Req::YtCaptionCues { video_id, vss_id, base_url, tlang } => {
-                    let res = crate::ytweb::fetch_caption_cues(&base_url, tlang.as_deref()).await.map_err(|e| format!("{e:#}"));
+                    let mut res = crate::ytweb::fetch_caption_cues(&base_url, tlang.as_deref()).await.map_err(|e| format!("{e:#}"));
+                    // Fallback: if YouTube refused &tlang=tr (or returned empty), fetch original and translate via Google/Unison.
+                    if let Some("tr") = tlang.as_deref() && res.as_ref().is_ok_and(|c| c.is_empty()) {
+                        if let Ok(orig) = crate::ytweb::fetch_caption_cues(&base_url, None).await && !orig.is_empty() {
+                            let translated = crate::ytweb::translate_cues_to_tr(
+                                &self.http(),
+                                &self.data_dir,
+                                &format!("yt_cc_{video_id}_{vss_id}"),
+                                orig,
+                                None,
+                            )
+                            .await;
+                            res = Ok(translated);
+                        }
+                    }
                     Resp::YtCaptionCues { video_id, vss_id, tlang, res }
+                }
+                Req::YtGenerateAiCaptions { video_id, start_secs } => {
+                    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    if let Ok(mut guard) = self.stt_cancel.lock() {
+                        if let Some(prev) = guard.replace(cancel.clone()) {
+                            prev.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    let vd = api.visitor_data(false).await.unwrap_or_default();
+                    let http = self.http();
+                    let tx = self.tx.clone();
+                    let wake = self.wake.clone();
+                    let vid = video_id.clone();
+                    let outcome = crate::stt::generate_ai_captions(&http, &self.data_dir, &vid, &vd, start_secs, cancel.clone(), |status, cues| {
+                        let _ = tx.send(Resp::YtAiCaptionsStatus { video_id: vid.clone(), status, cues, done: false });
+                        (wake)();
+                    })
+                    .await;
+                    match outcome {
+                        Ok(cues) => Resp::YtAiCaptionsStatus {
+                            video_id,
+                            status: Some("AI Türkçe altyazı hazır".to_owned()),
+                            cues: Some(cues),
+                            done: true,
+                        },
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            let status = (!msg.contains("cancelled")).then(|| format!("AI altyazı hatası: {msg}"));
+                            Resp::YtAiCaptionsStatus { video_id, status, cues: None, done: true }
+                        }
+                    }
                 }
                 Req::YtWatchLaterAdd { video_id } => {
                     let res = crate::ytweb::add_to_watch_later(api, &video_id).await.map_err(|e| format!("{e:#}"));

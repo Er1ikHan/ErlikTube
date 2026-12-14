@@ -591,6 +591,9 @@ impl App {
             // Smart shuffle's: only the latest one asked for, while the queue is still
             // shuffled with that song playing. Never autoplay's, which adds to the end.
             Resp::Radio { seed, tracks, smart: true, .. } => {
+                if self.app_mode == super::AppMode::YouTube {
+                    return;
+                }
                 if self.smart_seed.as_ref() == Some(&seed) {
                     self.smart_seed = None;
                     if self.smart_shuffle && self.current_id() == Some(seed.as_str()) {
@@ -599,6 +602,9 @@ impl App {
                 }
             }
             Resp::Radio { seed, tracks, smart: false, ask } => {
+                if self.app_mode == super::AppMode::YouTube {
+                    return;
+                }
                 // A radio asked for since (`start_radio`) replaced this one.
                 if self.radio_pending != Some(ask) {
                     return;
@@ -976,7 +982,7 @@ impl App {
             }
             Resp::Reachable(_) => {}
             Resp::Offline => self.on_offline(None),
-            Resp::YtHome { append, res } => {
+            Resp::YtHome { append, refreshed, res } => {
                 self.yt_state.home_loading = false;
                 match res {
                     Ok(feed) => {
@@ -986,9 +992,20 @@ impl App {
                                     prev.videos.push(v);
                                 }
                             }
+                            for s in feed.shorts {
+                                if !prev.shorts.iter().any(|x| x.id == s.id) {
+                                    prev.shorts.push(s);
+                                }
+                            }
+                            if !feed.chips.is_empty() && prev.chips.is_empty() {
+                                prev.chips = feed.chips;
+                            }
                             prev.continuation = feed.continuation;
                         } else {
                             self.yt_state.home = Some(feed);
+                            if refreshed {
+                                self.toast("Ana sayfa yenilendi");
+                            }
                         }
                         self.yt_state.home_error = None;
                     }
@@ -1003,6 +1020,11 @@ impl App {
                             for v in feed.videos {
                                 if !prev.videos.iter().any(|x| x.id == v.id) {
                                     prev.videos.push(v);
+                                }
+                            }
+                            for s in feed.shorts {
+                                if !prev.shorts.iter().any(|x| x.id == s.id) {
+                                    prev.shorts.push(s);
                                 }
                             }
                             prev.continuation = feed.continuation;
@@ -1096,6 +1118,11 @@ impl App {
                                     prev.videos.push(v);
                                 }
                             }
+                            for s in ch.shorts {
+                                if !prev.shorts.iter().any(|x| x.id == s.id) {
+                                    prev.shorts.push(s);
+                                }
+                            }
                             for p in ch.playlists {
                                 if !prev.playlists.iter().any(|x| x.id == p.id) {
                                     prev.playlists.push(p);
@@ -1163,9 +1190,35 @@ impl App {
                 {
                     self.yt_state.cc_loading = false;
                     match res {
-                        Ok(cues) => self.yt_state.cc_cues = cues,
+                        Ok(cues) => {
+                            if cues.is_empty() && self.yt_state.cc_enabled && self.yt_state.cc_ai_status.is_none() {
+                                super::youtube::request_ai_captions(self, &video_id);
+                            } else {
+                                self.yt_state.cc_cues = cues;
+                            }
+                        }
                         Err(e) => log::debug!("yt caption cues for {video_id}: {e}"),
                     }
+                }
+            }
+            Resp::YtAiCaptionsStatus { video_id, status, cues, done } => {
+                if video_id != self.yt_state.cc_video_id {
+                    return;
+                }
+                self.yt_state.cc_loading = !done;
+                if let Some(c) = cues {
+                    self.yt_state.cc_active_vss = Some("ai-tr".to_owned());
+                    self.yt_state.cc_active_tlang = None;
+                    self.yt_state.cc_enabled = true;
+                    self.yt_state.cc_cues = c;
+                }
+                if done {
+                    self.yt_state.cc_ai_status = None;
+                    if let Some(msg) = status {
+                        self.toast(msg);
+                    }
+                } else {
+                    self.yt_state.cc_ai_status = status;
                 }
             }
             Resp::YtWatchLaterAdded { res } => {
