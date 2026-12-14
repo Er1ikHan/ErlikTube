@@ -60,9 +60,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-const ALL_RELEASES: &str = "https://api.github.com/repos/grapedjuice/ytm-rs/releases";
-const BY_TAG: &str = "https://api.github.com/repos/grapedjuice/ytm-rs/releases/tags/v";
-pub const RELEASES: &str = "https://github.com/grapedjuice/ytm-rs/releases";
+const ALL_RELEASES: &str = "https://api.github.com/repos/Er1ikHan/ErlikTube/releases";
+const BY_TAG: &str = "https://api.github.com/repos/Er1ikHan/ErlikTube/releases/tags/v";
+pub const RELEASES: &str = "https://github.com/Er1ikHan/ErlikTube/releases";
 
 /// The first argument of the staged helper (see [`apply_main`]).
 const APPLY_FLAG: &str = "--apply-update";
@@ -332,7 +332,7 @@ fn asset_name(version: &str) -> String {
     } else {
         (if cfg!(target_arch = "aarch64") { "-arm64" } else { "" }.to_owned(), "exe")
     };
-    if portable { format!("ytm-rs-portable-{version}{suffix}.zip") } else { format!("ytm-rs-setup-{version}{suffix}.{setup}") }
+    if portable { format!("ErlikTube-portable-{version}{suffix}.zip") } else { format!("ErlikTube-setup-{version}{suffix}.{setup}") }
 }
 
 /// The portable build's folder: the download ships a `portable.txt` beside the exe
@@ -466,7 +466,10 @@ pub fn apply_main() -> bool {
         }
         // Even after a failure: the installer rolls back, so the old version is still there.
         // After this helper exits, so the next launch can delete it.
-        let exe = Path::new(dir).join("ytm-rs.exe");
+        let exe = {
+            let primary = Path::new(dir).join("ErlikTube.exe");
+            if primary.exists() { primary } else { Path::new(dir).join("ytm-rs.exe") }
+        };
         if relaunch == "1" && exe.exists() {
             start_after_exit(&exe);
         }
@@ -504,7 +507,7 @@ pub fn newer(a: &str, b: &str) -> bool {
         n => n.to_vec(),
     };
     let parse = |v: &str| {
-        let v = v.trim_start_matches('v');
+        let v = v.trim_start_matches('v').trim_end_matches("-erlik");
         match v.split_once(NIGHTLY) {
             Some((b, build)) => (base(b), Some(nums(build))),
             None => (base(v), None),
@@ -855,7 +858,7 @@ fn all_users(dir: &Path) -> bool {
     let read = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
-            w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6E0B7C4A-2D1F-4C8E-9B3A-7F5D1E2A9C40}_is1"),
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{9B4F2E1A-8C3D-4A71-B5E6-1D2C3A4E5F70}_is1"),
             w!("InstallLocation"),
             RRF_RT_REG_SZ,
             None,
@@ -1004,7 +1007,10 @@ fn unzip_exe(zip: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
     }
     let status = cmd.status()?;
     #[cfg(windows)]
-    let exe = dir.join("ytm-rs.exe");
+    let exe = {
+        let primary = dir.join("ErlikTube.exe");
+        if primary.exists() { primary } else { dir.join("ytm-rs.exe") }
+    };
     // Everything is in one top-level folder: the binary, or on macOS the app bundle.
     #[cfg(not(windows))]
     let exe = std::fs::read_dir(dir)?
@@ -1179,6 +1185,8 @@ name=io.github.grapedjuice.ytm-rs
     #[test]
     fn version_order() {
         assert!(newer("v0.2.8", "0.2.7"));
+        assert!(newer("v0.7.1", "0.7.0"));
+        assert!(newer("v0.7.0", "0.6.3-erlik"));
         assert!(newer("v0.10.0", "0.9.9"));
         assert!(newer("1.0", "0.99.99"));
         assert!(!newer("v0.2.7", "0.2.7"));

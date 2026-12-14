@@ -1261,6 +1261,16 @@ impl App {
             crate::transfer::Transfer::new(backend.data_dir(), Arc::new(move || b.wake()))
         };
         let hotkeys = hotkeys::State::new(backend.data_dir());
+        let initial_mode = if std::env::var_os("YTM_SMOKE").is_some()
+            || std::env::var_os("YTM_SEARCH").is_some()
+            || std::env::var_os("YTM_PAGE").is_some()
+        {
+            AppMode::Music
+        } else if get("app_mode").as_deref() == Some("music") {
+            AppMode::Music
+        } else {
+            AppMode::YouTube
+        };
         let mut app = Self {
             backend,
             audio,
@@ -1636,10 +1646,10 @@ impl App {
             smoke: None,
             zoom: 1.0,
             home_mood: false,
-            app_mode: AppMode::Music,
+            app_mode: initial_mode,
             music_queue: None,
             yt_queue: None,
-            startup_picker_open: std::env::var_os("YTM_SMOKE").is_none(),
+            startup_picker_open: false,
             pip_popup_open: false,
             yt_state: youtube::YtState::load(&get),
         };
@@ -1648,9 +1658,16 @@ impl App {
         app.find.sorts = get("list_sorts").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
         app.request_liked(false);
         app.load_kept_downloaded();
-        // Settings › Open on: in place, not a visit (nothing to go back to), and without
-        // the page transition.
-        if start != Page::Home {
+        if app.app_mode == AppMode::YouTube {
+            if let Some(m) = &mut app.media {
+                m.set_enabled(false);
+            }
+            app.page = Page::YtHome;
+            app.page_loaded();
+            app.page_changed = 0.0;
+        } else if start != Page::Home {
+            // Settings › Open on: in place, not a visit (nothing to go back to), and without
+            // the page transition.
             app.page = start;
             app.page_loaded();
             app.page_changed = 0.0;
@@ -3111,7 +3128,7 @@ impl eframe::App for App {
         } else {
             dev_screenshot(&ctx, now);
         }
-        youtube::startup_picker(self, &ctx);
+        // Settings over the window; mode picker removed so app launches directly into active mode.
         // Whether anything took the autoscroll's nudge, and its marker over everything.
         self.autoscroll.after_frame(&ctx);
         // Last, so it wins over whatever pointer a hover asked for.
@@ -3258,6 +3275,7 @@ impl eframe::App for App {
         storage.set_string("mini_x11", b(self.mini_x11));
         storage.set_string("song_notifications", b(self.song_notifications));
         storage.set_string("media_controls", b(self.media_controls));
+        storage.set_string("app_mode", if self.app_mode == AppMode::YouTube { "youtube" } else { "music" }.to_owned());
         let start = START_PAGES.iter().find(|(.., p)| *p == self.start_page).map_or("home", |(k, ..)| k);
         storage.set_string("start_page", start.to_owned());
         storage.set_string("sidebar_collapsed", b(self.sidebar_collapsed));

@@ -612,23 +612,23 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         if cfg!(target_os = "macos") {
             ui.add_space(icon_x - 16.0);
         } else {
-            ui.add_space(4.0 + shift);
-            let (r, resp) = ui.allocate_exact_size(vec2(40.0, 32.0), Sense::click());
+            ui.add_space(2.0 + shift);
+            let (r, resp) = ui.allocate_exact_size(vec2(34.0, 32.0), Sense::click());
             sidebar_button(app, ui, r, resp);
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             ui.multiply_opacity(a);
         }
-        let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
         paint_brand_logo(ui, r, 7);
         if cfg!(target_os = "macos") {
             ui.multiply_opacity(a);
         }
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         let yt_mode = app.app_mode == super::AppMode::YouTube;
         let text_r = if yt_mode {
-            ui.label(egui::RichText::new("ErlikTube").font(theme::bold(20.0)).color(theme::text())).rect
+            ui.label(egui::RichText::new("ErlikTube").font(theme::bold(17.5)).color(theme::text())).rect
         } else {
-            ui.label(egui::RichText::new("ErlikMusic").font(theme::bold(20.0)).color(theme::text())).rect
+            ui.label(egui::RichText::new("ErlikMusic").font(theme::bold(17.5)).color(theme::text())).rect
         };
         let clickable = !collapsed || cfg!(target_os = "macos");
         let target = if collapsed { r } else { r.union(text_r) };
@@ -1260,7 +1260,7 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
         let brand = |app: &mut App, ui: &mut Ui| {
             ui.add_space(6.0);
             let yt_mode = app.app_mode == super::AppMode::YouTube;
-            let text_r = ui.allocate_ui_with_layout(vec2(150.0, app.look().app.search_look.height.max(30.0)), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            let text_r = ui.allocate_ui_with_layout(vec2(168.0, app.look().app.search_look.height.max(30.0)), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let (lr, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
                 paint_brand_logo(ui, lr, 6);
                 ui.add_space(6.0);

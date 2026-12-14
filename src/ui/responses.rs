@@ -1038,6 +1038,11 @@ impl App {
                                     prev.shorts.push(s);
                                 }
                             }
+                            for c in feed.channels {
+                                if !prev.channels.iter().any(|x| x.id == c.id) {
+                                    prev.channels.push(c);
+                                }
+                            }
                             prev.continuation = feed.continuation;
                         } else {
                             self.yt_state.subscriptions = Some(feed);
@@ -1172,6 +1177,17 @@ impl App {
                         self.yt_state.watch_error = None;
                     }
                     Err(e) => self.yt_state.watch_error = Some(e),
+                }
+            }
+            Resp::YtShortsMore { res } => {
+                self.yt_state.shorts_loading_more = false;
+                if let Ok(page) = res {
+                    let mut seen: std::collections::HashSet<String> =
+                        self.yt_state.shorts_feed.iter().map(|v| v.id.clone()).collect();
+                    self.yt_state
+                        .shorts_feed
+                        .extend(page.shorts.into_iter().filter(|v| seen.insert(v.id.clone())));
+                    self.yt_state.shorts_continuation = page.continuation;
                 }
             }
             Resp::YtCaptions { video_id, res } => {

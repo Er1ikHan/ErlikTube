@@ -192,6 +192,7 @@ pub enum Req {
     YtSearch { query: String, filter: crate::ytweb::YtSearchFilter, continuation: Option<String> },
     YtChannel { id: String, tab: crate::ytweb::YtChannelTab, continuation: Option<String> },
     YtWatch { video_id: String },
+    YtShortsMore { seed_video_id: String, continuation: Option<String> },
     YtCaptions { video_id: String },
     YtCaptionCues { video_id: String, vss_id: String, base_url: String, tlang: Option<String> },
     YtGenerateAiCaptions { video_id: String, start_secs: u32 },
@@ -265,6 +266,7 @@ impl Req {
             Req::YtSearch { .. } => "YouTube Arama",
             Req::YtChannel { .. } => "YouTube Kanalı",
             Req::YtWatch { .. } => "YouTube İzle",
+            Req::YtShortsMore { .. } => "YouTube Shorts",
             Req::YtCaptions { .. } | Req::YtCaptionCues { .. } | Req::YtGenerateAiCaptions { .. } => "YouTube Altyazılar",
             Req::YtWatchLaterAdd { .. } => "Daha Sonra İzle",
         }
@@ -272,7 +274,7 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::Lyrics { .. } | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::KeptListed { .. } | Req::SongAlbum(_) | Req::YtWatch { .. } | Req::YtCaptions { .. } | Req::YtCaptionCues { .. } | Req::YtGenerateAiCaptions { .. })
+        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::Lyrics { .. } | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::KeptListed { .. } | Req::SongAlbum(_) | Req::YtWatch { .. } | Req::YtShortsMore { .. } | Req::YtCaptions { .. } | Req::YtCaptionCues { .. } | Req::YtGenerateAiCaptions { .. })
     }
 }
 
@@ -749,6 +751,7 @@ pub enum Resp {
     YtSearch { query: String, filter: crate::ytweb::YtSearchFilter, append: bool, res: Result<crate::ytweb::YtSearchPage, String> },
     YtChannel { id: String, tab: crate::ytweb::YtChannelTab, append: bool, res: Result<crate::ytweb::YtChannelPage, String> },
     YtWatch { video_id: String, res: Result<crate::ytweb::YtWatchData, String> },
+    YtShortsMore { res: Result<crate::ytweb::YtShortsPage, String> },
     YtCaptions { video_id: String, res: Result<crate::ytweb::YtCaptionsInfo, String> },
     YtCaptionCues { video_id: String, vss_id: String, tlang: Option<String>, res: Result<Vec<crate::ytweb::YtCaptionCue>, String> },
     YtAiCaptionsStatus { video_id: String, status: Option<String>, cues: Option<Vec<crate::ytweb::YtCaptionCue>>, done: bool },
@@ -794,6 +797,7 @@ impl Resp {
                 | Resp::YtPlaylists { .. }
                 | Resp::YtChannel { .. }
                 | Resp::YtWatch { .. }
+                | Resp::YtShortsMore { .. }
                 | Resp::YtWatchLaterAdded { .. }
         )
     }
@@ -2378,6 +2382,12 @@ impl Backend {
                 Req::YtWatch { video_id } => {
                     let res = crate::ytweb::watch_next(api, &video_id).await.map_err(|e| format!("{e:#}"));
                     Resp::YtWatch { video_id, res }
+                }
+                Req::YtShortsMore { seed_video_id, continuation } => {
+                    let res = crate::ytweb::shorts_more(api, &seed_video_id, continuation.as_deref())
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    Resp::YtShortsMore { res }
                 }
                 Req::YtCaptions { video_id } => {
                     let res = crate::ytweb::caption_tracks(api, &video_id).await.map_err(|e| format!("{e:#}"));

@@ -140,7 +140,14 @@ pub struct YtHomeChip {
 pub struct YtFeedPage {
     pub videos: Vec<YtVideo>,
     pub shorts: Vec<YtVideo>,
+    pub channels: Vec<YtChannelItem>,
     pub chips: Vec<YtHomeChip>,
+    pub continuation: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct YtShortsPage {
+    pub shorts: Vec<YtVideo>,
     pub continuation: Option<String>,
 }
 
@@ -340,12 +347,28 @@ pub async fn home(api: &Api, params: Option<&str>, continuation: Option<&str>, p
 
 pub async fn subscriptions(api: &Api, continuation: Option<&str>) -> anyhow::Result<YtFeedPage> {
     anyhow::ensure!(api.account().is_some(), "Abonelikler için Google hesabınızla giriş yapın.");
-    let body = match continuation {
-        Some(c) => json!({ "continuation": c }),
-        None => json!({ "browseId": "FEsubscriptions" }),
-    };
-    let v = post(api, "browse", body, true).await?;
-    Ok(parse_feed(&v))
+    if let Some(c) = continuation {
+        let v = post(api, "browse", json!({ "continuation": c }), true).await?;
+        return Ok(parse_feed(&v));
+    }
+    let (subs_res, channels_res, guide_res) = tokio::join!(
+        post(api, "browse", json!({ "browseId": "FEsubscriptions" }), true),
+        post(api, "browse", json!({ "browseId": "FEchannels" }), true),
+        post(api, "guide", json!({}), true),
+    );
+    let subs_v = subs_res?;
+    let mut feed = parse_feed(&subs_v);
+    let mut channels = Vec::new();
+    let mut seen = HashSet::new();
+    if let Ok(ch_v) = channels_res {
+        collect_subscribed_channels(&ch_v, &mut channels, &mut seen);
+    }
+    if let Ok(g_v) = guide_res {
+        collect_subscribed_channels(&g_v, &mut channels, &mut seen);
+    }
+    collect_subscribed_channels(&subs_v, &mut channels, &mut seen);
+    feed.channels = channels;
+    Ok(feed)
 }
 
 pub async fn history(api: &Api, continuation: Option<&str>) -> anyhow::Result<YtFeedPage> {
@@ -780,6 +803,62 @@ fn channel_from_renderer(c: &Value) -> Option<YtChannelItem> {
     })
 }
 
+pub(crate) fn collect_subscribed_channels(v: &Value, out: &mut Vec<YtChannelItem>, seen: &mut HashSet<String>) {
+    match v {
+        Value::Object(map) => {
+            for key in ["channelRenderer", "gridChannelRenderer"] {
+                if let Some(c) = map.get(key)
+                    && let Some(ch) = channel_from_renderer(c)
+                    && ch.id.starts_with("UC")
+                    && seen.insert(ch.id.clone())
+                {
+                    out.push(ch);
+                }
+            }
+            if let Some(c) = map.get("channelListItemRenderer")
+                && let Some(id) = c["channelId"].as_str().map(str::trim).filter(|id| id.starts_with("UC"))
+                && seen.insert(id.to_owned())
+            {
+                let name = non_empty_text(&c["title"]).unwrap_or_else(|| id.to_owned());
+                let thumb = thumbs_of(&c["thumbnail"]).into_iter().last().map(|t| t.url);
+                out.push(YtChannelItem {
+                    id: id.to_owned(),
+                    name,
+                    thumb,
+                    subs: None,
+                    handle: None,
+                });
+            }
+            if let Some(g) = map.get("guideEntryRenderer")
+                && let Some(id) = g["navigationEndpoint"]["browseEndpoint"]["browseId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|id| id.starts_with("UC"))
+                && seen.insert(id.to_owned())
+            {
+                let name = non_empty_text(&g["formattedTitle"]).unwrap_or_else(|| id.to_owned());
+                let thumb = thumbs_of(&g["thumbnail"]).into_iter().last().map(|t| t.url);
+                out.push(YtChannelItem {
+                    id: id.to_owned(),
+                    name,
+                    thumb,
+                    subs: None,
+                    handle: None,
+                });
+            }
+            for child in map.values() {
+                collect_subscribed_channels(child, out, seen);
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                collect_subscribed_channels(child, out, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn playlist_from_renderer(p: &Value) -> Option<YtPlaylistItem> {
     let id = p["playlistId"].as_str()?.trim();
     if id.is_empty() {
@@ -1096,6 +1175,125 @@ fn parse_search(v: &Value) -> YtSearchPage {
     let (mut sv, mut sc, mut sp) = (HashSet::new(), HashSet::new(), HashSet::new());
     walk_search(v, &mut out, &mut sv, &mut sc, &mut sp);
     out
+}
+
+fn find_continuation_token(v: &Value) -> Option<String> {
+    match v {
+        Value::Object(map) => {
+            if let Some(tok) = map
+                .get("continuationCommand")
+                .and_then(|c| c["token"].as_str())
+                .filter(|t| t.len() >= 20)
+            {
+                return Some(tok.to_owned());
+            }
+            for child in map.values() {
+                if let Some(tok) = find_continuation_token(child) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => arr.iter().find_map(find_continuation_token),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_reel_sequence_page(v: &Value) -> YtShortsPage {
+    let mut shorts = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(entries) = v["entries"].as_array() {
+        for entry in entries {
+            let ep = &entry["command"]["reelWatchEndpoint"];
+            let Some(id) = ep["videoId"].as_str().map(str::trim).filter(|s| s.len() == 11) else {
+                continue;
+            };
+            if !seen.insert(id.to_owned()) {
+                continue;
+            }
+            let thumbs = thumbs_of(&ep["thumbnail"]);
+            let vd = &ep["unserializedPrefetchData"]["playerResponse"]["videoDetails"];
+            let title = vd["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_owned();
+            let channel = vd["author"].as_str().map(str::trim).unwrap_or("").to_owned();
+            let channel_id = vd["channelId"].as_str().filter(|s| s.starts_with("UC")).map(str::to_owned);
+            let views = vd["viewCount"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("{s} görüntüleme"));
+            shorts.push(YtVideo {
+                id: id.to_owned(),
+                title,
+                channel,
+                channel_id,
+                thumbs,
+                duration: Some("Shorts".to_owned()),
+                duration_secs: None,
+                views,
+                published: None,
+                is_live: false,
+            });
+        }
+    }
+    let continuation = v["continuationEndpoint"]["continuationCommand"]["token"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| find_continuation_token(v));
+    YtShortsPage { shorts, continuation }
+}
+
+/// Load more YouTube Shorts infinitely using `reel/reel_item_watch` + `reel/reel_watch_sequence`.
+pub async fn shorts_more(api: &Api, seed_video_id: &str, continuation: Option<&str>) -> anyhow::Result<YtShortsPage> {
+    let authed = api.account().is_some();
+    let mut token = match continuation {
+        Some(t) if !t.is_empty() => t.to_owned(),
+        _ => {
+            let body = json!({
+                "playerRequest": { "videoId": seed_video_id },
+                "disablePlayerResponse": true,
+            });
+            let riw = match post(api, "reel/reel_item_watch", body.clone(), authed).await {
+                Ok(v) => v,
+                Err(_) if authed => post(api, "reel/reel_item_watch", body, false).await?,
+                Err(e) => return Err(e),
+            };
+            find_continuation_token(&riw)
+                .ok_or_else(|| anyhow::anyhow!("Shorts continuation token bulunamadı"))?
+        }
+    };
+
+    let mut page = {
+        let body = json!({ "sequenceParams": token });
+        let seq = match post(api, "reel/reel_watch_sequence", body.clone(), authed).await {
+            Ok(v) => v,
+            Err(_) if authed => post(api, "reel/reel_watch_sequence", body, false).await?,
+            Err(e) => return Err(e),
+        };
+        parse_reel_sequence_page(&seq)
+    };
+
+    // Initial seed sequence often returns only 1 entry + a continuation for ~10 more; follow it once.
+    if page.shorts.len() < 5
+        && let Some(next_tok) = page.continuation.clone()
+        && next_tok != token
+    {
+        token = next_tok;
+        let body = json!({ "sequenceParams": token });
+        if let Ok(seq2) = post(api, "reel/reel_watch_sequence", body, authed).await {
+            let page2 = parse_reel_sequence_page(&seq2);
+            let mut seen: HashSet<String> = page.shorts.iter().map(|v| v.id.clone()).collect();
+            page.shorts.extend(page2.shorts.into_iter().filter(|v| seen.insert(v.id.clone())));
+            page.continuation = page2.continuation;
+        }
+    }
+
+    Ok(page)
 }
 
 fn find_subscribed_bool(v: &Value) -> Option<bool> {
@@ -1717,5 +1915,70 @@ mod tests {
         let v2 = video_from_shorts_lockup(&with_reel).expect("lockup with reelWatchEndpoint thumbnail");
         assert_eq!(v2.thumbs.len(), 1);
         assert_eq!(v2.thumbs[0].url, "https://i.ytimg.com/vi/lmnopqrstuv/hq2.jpg");
+    }
+
+    #[test]
+    fn parses_reel_watch_sequence_entries_and_continuation() {
+        let seq = json!({
+            "entries": [
+                {
+                    "command": {
+                        "reelWatchEndpoint": {
+                            "videoId": "K4NfNTzMMyw",
+                            "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/K4NfNTzMMyw/frame0.jpg", "width": 1080, "height": 1920 }] },
+                            "unserializedPrefetchData": {
+                                "playerResponse": {
+                                    "videoDetails": {
+                                        "title": "Test Short",
+                                        "author": "TestChannel",
+                                        "channelId": "UC1234567890123456789012",
+                                        "viewCount": "12345"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            ],
+            "continuationEndpoint": {
+                "continuationCommand": { "token": "next-shorts-seq-token-1234567890" }
+            }
+        });
+        let page = parse_reel_sequence_page(&seq);
+        assert_eq!(page.shorts.len(), 1);
+        assert_eq!(page.shorts[0].id, "K4NfNTzMMyw");
+        assert_eq!(page.shorts[0].title, "Test Short");
+        assert_eq!(page.shorts[0].channel, "TestChannel");
+        assert_eq!(page.continuation.as_deref(), Some("next-shorts-seq-token-1234567890"));
+    }
+
+    #[test]
+    fn collects_subscribed_channels_from_fechannels_and_guide() {
+        let sample = json!({
+            "items": [
+                {
+                    "gridChannelRenderer": {
+                        "channelId": "UCaaaaaaaaaaaaaaaaaaaaaa",
+                        "title": { "simpleText": "Kanal A" },
+                        "thumbnail": { "thumbnails": [{ "url": "//yt3.ggpht.com/a.jpg", "width": 88, "height": 88 }] }
+                    }
+                },
+                {
+                    "guideEntryRenderer": {
+                        "formattedTitle": { "simpleText": "Kanal B" },
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "UCbbbbbbbbbbbbbbbbbbbbbb" } },
+                        "thumbnail": { "thumbnails": [{ "url": "https://yt3.ggpht.com/b.jpg", "width": 88, "height": 88 }] }
+                    }
+                }
+            ]
+        });
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        collect_subscribed_channels(&sample, &mut out, &mut seen);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].name, "Kanal A");
+        assert_eq!(out[0].thumb.as_deref(), Some("https://yt3.ggpht.com/a.jpg"));
+        assert_eq!(out[1].id, "UCbbbbbbbbbbbbbbbbbbbbbb");
+        assert_eq!(out[1].name, "Kanal B");
     }
 }

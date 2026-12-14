@@ -525,8 +525,9 @@ impl Player {
     }
 
     /// The frame to show now, if a newer one than the last is due.
+    /// Small 8ms lead aligns with half a 60Hz vsync interval for smooth cadence.
     pub fn take_due(&self) -> Option<Frame> {
-        let now = video_clock(&self.status);
+        let now = video_clock(&self.status) + 0.008;
         let mut frames = self.shared.frames.lock().unwrap();
         let mut due = None;
         while frames.front().is_some_and(|f| f.pts <= now) {
@@ -619,30 +620,448 @@ fn to_image(yuv: &openh264::decoder::DecodedYUV, colors: Colors) -> egui::ColorI
     egui::ColorImage { size: [w, h], source_size: egui::vec2(w as f32, h as f32), pixels }
 }
 
+/// Convert NV12 (`Y` plane of height `coded_h` * `stride`, interleaved `UV` plane) into `ColorImage`
+/// cropped to visible `w x h`, using fast 2x2 luma/chroma blocks.
+fn nv12_to_image(buf: &[u8], stride: usize, coded_h: usize, w: usize, h: usize, colors: Colors) -> egui::ColorImage {
+    let m = colors.to_rgb();
+    let uv_base = stride.saturating_mul(coded_h);
+    let mut pixels = vec![egui::Color32::BLACK; w * h];
+    let mut row = 0;
+    while row + 1 < h {
+        let crow = row >> 1;
+        let y0_off = row * stride;
+        let y1_off = (row + 1) * stride;
+        let uv_off = uv_base + crow * stride;
+        if y1_off + w > buf.len() || uv_off + (w & !1) > buf.len() {
+            break;
+        }
+        let (yr0, yr1) = (&buf[y0_off..], &buf[y1_off..]);
+        let uv_row = &buf[uv_off..];
+        let (out0, out1) = pixels[row * w..(row + 2) * w].split_at_mut(w);
+        let mut x = 0;
+        while x + 1 < w {
+            let (u_val, v_val) = (uv_row[x] as i32 - 128, uv_row[x + 1] as i32 - 128);
+            let (rv, guv, bu) = (m.rv * v_val, m.gu * u_val + m.gv * v_val, m.bu * u_val);
+            out0[x] = m.rgb_with_chroma(yr0[x] as i32, rv, guv, bu);
+            out0[x + 1] = m.rgb_with_chroma(yr0[x + 1] as i32, rv, guv, bu);
+            out1[x] = m.rgb_with_chroma(yr1[x] as i32, rv, guv, bu);
+            out1[x + 1] = m.rgb_with_chroma(yr1[x + 1] as i32, rv, guv, bu);
+            x += 2;
+        }
+        if x < w && uv_off + x + 1 < buf.len() {
+            let (u_val, v_val) = (uv_row[x] as i32 - 128, uv_row[x + 1] as i32 - 128);
+            let (rv, guv, bu) = (m.rv * v_val, m.gu * u_val + m.gv * v_val, m.bu * u_val);
+            out0[x] = m.rgb_with_chroma(yr0[x] as i32, rv, guv, bu);
+            out1[x] = m.rgb_with_chroma(yr1[x] as i32, rv, guv, bu);
+        }
+        row += 2;
+    }
+    if row < h && row * stride + w <= buf.len() {
+        let crow = row >> 1;
+        let yr = &buf[row * stride..];
+        let uv_off = uv_base + crow * stride;
+        let out = &mut pixels[row * w..(row + 1) * w];
+        if uv_off < buf.len() {
+            let uv_row = &buf[uv_off..];
+            for (x, p) in out.iter_mut().enumerate() {
+                let cx = x & !1;
+                if cx + 1 < uv_row.len() {
+                    *p = m.rgb(yr[x] as i32, uv_row[cx], uv_row[cx + 1]);
+                }
+            }
+        }
+    }
+    egui::ColorImage { size: [w, h], source_size: egui::vec2(w as f32, h as f32), pixels }
+}
+
+#[cfg(windows)]
+mod mf {
+    use core::mem::ManuallyDrop;
+    use std::ptr::read_unaligned;
+
+    use windows::Win32::Media::MediaFoundation::{
+        IMFMediaType, IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
+        MFShutdown, MFStartup, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoArea,
+        MFVideoFormat_H264, MFVideoFormat_NV12, MFSTARTUP_LITE, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
+        MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE,
+        MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_VERSION,
+    };
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+    use windows::core::GUID;
+
+    use super::{Colors, nv12_to_image};
+
+    const CLSID_CMS_H264_DECODER_MFT: GUID = GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
+
+    pub struct MfDecoder {
+        mft: IMFTransform,
+        params: Vec<u8>,
+        need_params: bool,
+        stream_w: u32,
+        stream_h: u32,
+        coded_w: u32,
+        coded_h: u32,
+        display_w: u32,
+        display_h: u32,
+        stride: usize,
+        out_buf_bytes: u32,
+        provides_samples: bool,
+    }
+
+    impl MfDecoder {
+        pub fn new(params: &[u8], width: u32, height: u32) -> anyhow::Result<Self> {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
+            }
+            let init = (|| -> anyhow::Result<Self> {
+                let mft: IMFTransform = unsafe { CoCreateInstance(&CLSID_CMS_H264_DECODER_MFT, None, CLSCTX_INPROC_SERVER)? };
+                unsafe {
+                    if let Ok(attrs) = mft.GetAttributes() {
+                        let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+                    }
+                    let in_mt: IMFMediaType = MFCreateMediaType()?;
+                    in_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                    in_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+                    in_mt.SetUINT64(&MF_MT_FRAME_SIZE, (u64::from(width.max(16)) << 32) | u64::from(height.max(16)))?;
+                    mft.SetInputType(0, &in_mt, 0)?;
+                }
+                let mut dec = Self {
+                    mft,
+                    params: params.to_vec(),
+                    need_params: true,
+                    stream_w: width.max(16),
+                    stream_h: height.max(16),
+                    coded_w: width.max(16),
+                    coded_h: height.max(16),
+                    display_w: width.max(16),
+                    display_h: height.max(16),
+                    stride: width.max(16) as usize,
+                    out_buf_bytes: width.max(16) * height.max(16) * 2,
+                    provides_samples: false,
+                };
+                dec.select_nv12_output()?;
+                unsafe {
+                    dec.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+                    dec.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+                }
+                Ok(dec)
+            })();
+            if init.is_err() {
+                unsafe {
+                    let _ = MFShutdown();
+                }
+            }
+            init
+        }
+
+        fn select_nv12_output(&mut self) -> anyhow::Result<()> {
+            unsafe {
+                let mut idx = 0u32;
+                let mut picked = None;
+                while let Ok(mt) = self.mft.GetOutputAvailableType(0, idx) {
+                    if mt.GetGUID(&MF_MT_SUBTYPE).is_ok_and(|g| g == MFVideoFormat_NV12) {
+                        picked = Some(mt);
+                        break;
+                    }
+                    idx += 1;
+                }
+                let mt = picked.ok_or_else(|| anyhow::anyhow!("MF H264 decoder did not offer NV12"))?;
+                self.mft.SetOutputType(0, &mt, 0)?;
+                let cur = self.mft.GetOutputCurrentType(0).unwrap_or(mt);
+                if let Ok(fs) = cur.GetUINT64(&MF_MT_FRAME_SIZE) {
+                    self.coded_w = ((fs >> 32) as u32).max(16);
+                    self.coded_h = (fs as u32).max(16);
+                }
+                let raw_stride = cur.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|v| v as i32).unwrap_or(self.coded_w as i32);
+                self.stride = raw_stride.unsigned_abs().max(self.coded_w) as usize;
+
+                let mut area_bytes = [0u8; std::mem::size_of::<MFVideoArea>()];
+                let got_area = cur
+                    .GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area_bytes, None)
+                    .or_else(|_| cur.GetBlob(&MF_MT_GEOMETRIC_APERTURE, &mut area_bytes, None));
+                if got_area.is_ok() {
+                    let area: MFVideoArea = read_unaligned(area_bytes.as_ptr() as *const MFVideoArea);
+                    self.display_w = (area.Area.cx.max(1) as u32).min(self.coded_w);
+                    self.display_h = (area.Area.cy.max(1) as u32).min(self.coded_h);
+                } else {
+                    self.display_w = self.coded_w.min(self.stream_w);
+                    self.display_h = self.coded_h.min(self.stream_h);
+                }
+
+                let info = self.mft.GetOutputStreamInfo(0)?;
+                let prov_mask = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
+                self.provides_samples = (info.dwFlags & prov_mask) != 0;
+                let min_nv12 = (self.stride * self.coded_h as usize * 3 / 2 + 4096) as u32;
+                self.out_buf_bytes = info.cbSize.max(min_nv12);
+            }
+            Ok(())
+        }
+
+        pub fn flush(&mut self) {
+            unsafe {
+                let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            }
+            self.need_params = true;
+        }
+
+        pub fn decode(&mut self, annex_b: &[u8], pts: f64, colors: Colors, out: &mut Vec<(f64, egui::ColorImage)>) -> anyhow::Result<()> {
+            let prefix = if self.need_params && !self.params.is_empty() {
+                self.params.as_slice()
+            } else {
+                &[]
+            };
+            let total = prefix.len() + annex_b.len();
+            if total == 0 {
+                return Ok(());
+            }
+            let sample = unsafe {
+                let buf = MFCreateMemoryBuffer(total as u32)?;
+                let mut ptr = std::ptr::null_mut();
+                buf.Lock(&mut ptr, None, None)?;
+                if !prefix.is_empty() {
+                    std::ptr::copy_nonoverlapping(prefix.as_ptr(), ptr, prefix.len());
+                }
+                std::ptr::copy_nonoverlapping(annex_b.as_ptr(), ptr.add(prefix.len()), annex_b.len());
+                buf.Unlock()?;
+                buf.SetCurrentLength(total as u32)?;
+                let sample: IMFSample = MFCreateSample()?;
+                sample.AddBuffer(&buf)?;
+                sample.SetSampleTime((pts * 10_000_000.0).round() as i64)?;
+                sample
+            };
+            self.need_params = false;
+
+            let mut fed = unsafe { self.mft.ProcessInput(0, &sample, 0) };
+            if let Err(ref e) = fed
+                && e.code() == MF_E_NOTACCEPTING
+            {
+                self.drain(colors, out)?;
+                fed = unsafe { self.mft.ProcessInput(0, &sample, 0) };
+            }
+            fed?;
+            self.drain(colors, out)
+        }
+
+        fn drain(&mut self, colors: Colors, out: &mut Vec<(f64, egui::ColorImage)>) -> anyhow::Result<()> {
+            loop {
+                let alloc_sample = if self.provides_samples {
+                    None
+                } else {
+                    unsafe {
+                        let buf = MFCreateMemoryBuffer(self.out_buf_bytes)?;
+                        let s = MFCreateSample()?;
+                        s.AddBuffer(&buf)?;
+                        Some(s)
+                    }
+                };
+                let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: ManuallyDrop::new(alloc_sample),
+                    dwStatus: 0,
+                    pEvents: ManuallyDrop::new(None),
+                };
+                let mut status = 0u32;
+                let hr = unsafe { self.mft.ProcessOutput(0, std::slice::from_mut(&mut out_buf), &mut status) };
+                let returned_sample = ManuallyDrop::into_inner(out_buf.pSample);
+                let _events = ManuallyDrop::into_inner(out_buf.pEvents);
+                match hr {
+                    Ok(()) => {
+                        if let Some(s) = returned_sample {
+                            let out_pts = unsafe { s.GetSampleTime().unwrap_or(0) } as f64 / 10_000_000.0;
+                            let buf = unsafe { s.ConvertToContiguousBuffer()? };
+                            unsafe {
+                                let mut ptr = std::ptr::null_mut();
+                                let mut len = 0u32;
+                                buf.Lock(&mut ptr, None, Some(&mut len))?;
+                                let slice = std::slice::from_raw_parts(ptr, len as usize);
+                                let img = nv12_to_image(slice, self.stride, self.coded_h as usize, self.display_w as usize, self.display_h as usize, colors);
+                                let _ = buf.Unlock();
+                                out.push((out_pts, img));
+                            }
+                        }
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        self.select_nv12_output()?;
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                        break;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for MfDecoder {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                let _ = MFShutdown();
+            }
+        }
+    }
+}
+
+enum VideoDecoder {
+    #[cfg(windows)]
+    Mf(mf::MfDecoder),
+    OpenH264 {
+        dec: Decoder,
+        pending: BinaryHeap<Pts>,
+    },
+}
+
+impl VideoDecoder {
+    fn open(track: &Track, width: u32, height: u32) -> anyhow::Result<Self> {
+        #[cfg(windows)]
+        {
+            match mf::MfDecoder::new(&track.params, width, height) {
+                Ok(d) => {
+                    log::info!("video: Windows Media Foundation H.264 decoder active ({width}x{height})");
+                    return Ok(Self::Mf(d));
+                }
+                Err(e) => log::warn!("video: MF decoder init failed ({e:#}); falling back to OpenH264"),
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (width, height);
+        Ok(Self::OpenH264 { dec: new_decoder(track)?, pending: BinaryHeap::new() })
+    }
+
+    fn reset(&mut self, track: &Track) -> anyhow::Result<()> {
+        match self {
+            #[cfg(windows)]
+            Self::Mf(d) => {
+                d.flush();
+                Ok(())
+            }
+            Self::OpenH264 { dec, pending } => {
+                *dec = new_decoder(track)?;
+                pending.clear();
+                Ok(())
+            }
+        }
+    }
+
+    fn decode(&mut self, annex_b: &[u8], sample_pts: f64, colors: Colors, out: &mut Vec<(f64, egui::ColorImage)>) {
+        out.clear();
+        match self {
+            #[cfg(windows)]
+            Self::Mf(d) => {
+                let _ = d.decode(annex_b, sample_pts, colors, out);
+            }
+            Self::OpenH264 { dec, pending } => {
+                let Ok(decoded) = dec.decode(annex_b) else { return };
+                pending.push(Pts(sample_pts));
+                while pending.len() > 8 {
+                    pending.pop();
+                }
+                if let (Some(yuv), Some(Pts(pts))) = (decoded, pending.pop()) {
+                    out.push((pts, to_image(&yuv, colors)));
+                }
+            }
+        }
+    }
+}
+
+fn spawn_fragment_prefetcher(
+    fragments: Vec<Fragment>,
+    url: String,
+    http: reqwest::Client,
+    stop: Arc<AtomicBool>,
+    seek_req: Arc<Mutex<(u64, usize)>>,
+) -> crossbeam_channel::Receiver<(usize, u64, anyhow::Result<Vec<u8>>)> {
+    let (tx, rx) = crossbeam_channel::bounded(3);
+    std::thread::Builder::new()
+        .name("video-dl".into())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+            let url = RefCell::new(url);
+            let mut epoch = 0u64;
+            let mut cursor = fragments.len();
+            while !stop.load(Ordering::Relaxed) {
+                let (want_gen, want_start) = *seek_req.lock().unwrap();
+                if want_gen != epoch {
+                    epoch = want_gen;
+                    cursor = want_start;
+                }
+                if cursor >= fragments.len() {
+                    std::thread::sleep(Duration::from_millis(12));
+                    continue;
+                }
+                let f = fragments[cursor];
+                let mut dl = Download { rt: &rt, http: &http, url: &url, from: f.offset, to: f.offset + f.size as u64 - 1, resp: None, tries: 0 };
+                let mut bytes = Vec::with_capacity(f.size as usize);
+                let res = loop {
+                    if stop.load(Ordering::Relaxed) || seek_req.lock().unwrap().0 != epoch {
+                        break None;
+                    }
+                    match dl.more(&mut bytes) {
+                        Ok(true) => {}
+                        Ok(false) => break Some(Ok(bytes)),
+                        Err(e) => break Some(Err(e)),
+                    }
+                };
+                if let Some(res) = res {
+                    let is_err = res.is_err();
+                    let mut msg = Some((cursor, epoch, res));
+                    while let Some(item) = msg.take() {
+                        if stop.load(Ordering::Relaxed) || seek_req.lock().unwrap().0 != epoch {
+                            break;
+                        }
+                        match tx.send_timeout(item, Duration::from_millis(20)) {
+                            Ok(()) => break,
+                            Err(crossbeam_channel::SendTimeoutError::Timeout(back)) => msg = Some(back),
+                            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return,
+                        }
+                    }
+                    if is_err {
+                        cursor = fragments.len();
+                    } else if seek_req.lock().unwrap().0 == epoch {
+                        cursor += 1;
+                    }
+                }
+            }
+        })
+        .expect("a thread for video download");
+    rx
+}
+
 fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, shared: &Shared) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     // One for all of the video's requests: once on the second host, each goes there.
     let url = RefCell::new(stream.url.clone());
-    let download = |from: u64, to: u64| Download { rt: &rt, http, url: &url, from, to, resp: None, tries: 0 };
     // The header and the index after it, in one request.
-    let start = download(0, stream.index.1).all()?;
+    let start = Download { rt: &rt, http, url: &url, from: 0, to: stream.index.1, resp: None, tries: 0 }.all()?;
     let head = start.get(..=stream.init_end as usize).ok_or_else(|| anyhow::anyhow!("short header"))?;
     let index = start.get(stream.index.0 as usize..).ok_or_else(|| anyhow::anyhow!("short index"))?;
     let track = parse_track(find(head, &["moov"]).ok_or_else(|| anyhow::anyhow!("no moov"))?).ok_or_else(|| anyhow::anyhow!("not H.264 in MP4"))?;
     let fragments = find(index, &["sidx"]).and_then(|s| parse_index(s, stream.index.1 + 1)).filter(|f| !f.is_empty()).ok_or_else(|| anyhow::anyhow!("no index"))?;
     log::info!("video: {}x{}, {} fragments", stream.width, stream.height, fragments.len());
 
-    let mut decoder = new_decoder(&track)?;
-    let mut next = fragment_at(&fragments, video_clock(status));
-    let mut pending: BinaryHeap<Pts> = BinaryHeap::new();
-    // The last frame out of the decoder: with none waiting to show, where the picture is.
+    let mut decoder = VideoDecoder::open(&track, stream.width, stream.height)?;
+    let start_frag = fragment_at(&fragments, video_clock(status));
+    let mut dl_gen = 1u64;
+    let seek_req = Arc::new(Mutex::new((dl_gen, start_frag)));
+    let dl_stop = Arc::new(AtomicBool::new(false));
+    struct StopGuard(Arc<AtomicBool>);
+    impl Drop for StopGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let _dl_guard = StopGuard(dl_stop.clone());
+    let rx = spawn_fragment_prefetcher(fragments.clone(), url.into_inner(), http.clone(), dl_stop, seek_req.clone());
+
+    let mut next = start_frag;
     let mut last_out = fragments[next].start;
-    // Where to start over, from deeper in.
     let mut restart = None;
     let mut consecutive_late: u32 = 0;
-    // Since starting or starting over, until there's a picture: for the log.
     let mut waiting_since = Some((std::time::Instant::now(), fragments[next].start));
-    // The earliest frame still to show.
+    let mut decoded_batch: Vec<(f64, egui::ColorImage)> = Vec::new();
     let showing_from = |last_out: f64| shared.frames.lock().unwrap().front().map_or(last_out, |f| f.pts);
     'play: while !shared.stop.load(Ordering::Relaxed) {
         let clock = video_clock(status);
@@ -651,44 +1070,51 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
             last_out = fragments[at].start;
             consecutive_late = 0;
             waiting_since = Some((std::time::Instant::now(), clock));
-            decoder = new_decoder(&track)?;
-            pending.clear();
+            decoder.reset(&track)?;
             shared.frames.lock().unwrap().clear();
+            dl_gen += 1;
+            *seek_req.lock().unwrap() = (dl_gen, at);
+            while rx.try_recv().is_ok() {}
         }
         if shared.frames.lock().unwrap().len() >= READY || next >= fragments.len() {
-            std::thread::sleep(Duration::from_millis(12));
+            std::thread::sleep(Duration::from_millis(8));
             continue;
         }
-        let f = fragments[next];
+        let bytes = loop {
+            if shared.stop.load(Ordering::Relaxed) {
+                break 'play;
+            }
+            let clock = video_clock(status);
+            if let Some(at) = seek_target(&fragments, next, clock, showing_from(last_out), last_out) {
+                restart = Some(at);
+                continue 'play;
+            }
+            match rx.recv_timeout(Duration::from_millis(16)) {
+                Ok((idx, g, res)) if g == dl_gen && idx == next => break res?,
+                Ok(_) => continue,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break 'play,
+            }
+        };
         next += 1;
-        // Decoded as it arrives: each picture once its bytes are in, not after all of them.
-        let mut dl = download(f.offset, f.offset + f.size as u64 - 1);
-        let (mut bytes, mut done) = (Vec::with_capacity(f.size as usize), 0);
-        loop {
-            let more = dl.more(&mut bytes)?;
-            let samples = parse_fragment(&bytes, &track);
-            while let Some(sample) = samples.get(done).filter(|s| s.at + s.size <= bytes.len()) {
-                done += 1;
-                let data = &bytes[sample.at..sample.at + sample.size];
-                let clock = video_clock(status);
-                // Skipped through: on from the fragment the clock is in.
-                if let Some(at) = seek_target(&fragments, next - 1, clock, showing_from(last_out), last_out) {
-                    restart = Some(at);
-                    continue 'play;
-                }
-                // Catching up (starting, or after a seek): a picture nothing else is made
-                // from needn't be decoded to get to the ones that show. About half the work.
-                if sample.pts < clock - LATE && disposable(data, track.nal_len) {
-                    continue;
-                }
-                let Ok(decoded) = decoder.decode(&annex_b(data, track.nal_len)) else { continue };
-                pending.push(Pts(sample.pts));
-                while pending.len() > 8 {
-                    pending.pop();
-                }
-                let Some(yuv) = decoded else { continue };
-                let Some(Pts(pts)) = pending.pop() else { continue };
+        let samples = parse_fragment(&bytes, &track);
+        for sample in samples {
+            if shared.stop.load(Ordering::Relaxed) {
+                break 'play;
+            }
+            let Some(data) = bytes.get(sample.at..sample.at + sample.size) else { break };
+            let clock = video_clock(status);
+            if let Some(at) = seek_target(&fragments, next - 1, clock, showing_from(last_out), last_out) {
+                restart = Some(at);
+                continue 'play;
+            }
+            if sample.pts < clock - LATE && disposable(data, track.nal_len) {
+                continue;
+            }
+            decoder.decode(&annex_b(data, track.nal_len), sample.pts, track.colors, &mut decoded_batch);
+            for (pts, image) in decoded_batch.drain(..) {
                 last_out = pts;
+                let clock = video_clock(status);
                 if pts < clock - LATE {
                     if pts < clock - 0.6 {
                         consecutive_late += 1;
@@ -703,8 +1129,7 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
                     continue;
                 }
                 consecutive_late = 0;
-                let frame = Frame { pts, image: to_image(&yuv, track.colors) };
-                // Paused, or decoding ahead: wait with this frame for room.
+                let frame = Frame { pts, image };
                 loop {
                     if shared.stop.load(Ordering::Relaxed) {
                         break 'play;
@@ -717,15 +1142,12 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
                     if shared.frames.lock().unwrap().len() < READY {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(8));
+                    std::thread::sleep(Duration::from_millis(6));
                 }
                 shared.frames.lock().unwrap().push_back(frame);
                 if let Some((since, from)) = waiting_since.take() {
                     log::info!("video: picture {:.0} ms after starting at {from:.1} s", since.elapsed().as_secs_f64() * 1000.0);
                 }
-            }
-            if !more {
-                break;
             }
         }
     }
@@ -1341,5 +1763,42 @@ mod tests {
         assert_eq!(uv, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)));
         // All black: can't tell.
         assert_eq!(content_uv(&framed(egui::Rect::NOTHING)), None);
+    }
+
+    #[test]
+    fn nv12_to_image_matches_bt709_tv_range_colors() {
+        // 4x4 NV12: top 2 rows Y=16 (black), bottom 2 rows Y=235 (white), neutral UV=128.
+        let mut buf = vec![16u8; 4 * 2];
+        buf.extend(vec![235u8; 4 * 2]);
+        buf.extend(vec![128u8; 4 * 2]);
+        let img = nv12_to_image(&buf, 4, 4, 4, 4, Colors::default());
+        assert_eq!(img.size, [4, 4]);
+        assert_eq!(img.pixels[0], egui::Color32::BLACK);
+        assert_eq!(img.pixels[3 * 4 + 3], egui::Color32::WHITE);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mf_decoder_decodes_encoded_h264_frame() {
+        let (w, h) = (64usize, 32usize);
+        let mut enc = openh264::encoder::Encoder::with_api_config(OpenH264API::from_source(), openh264::encoder::EncoderConfig::new()).unwrap();
+        let rgb: Vec<u8> = (0..w * h).flat_map(|i| if i % w < w / 2 { [220u8, 40, 30] } else { [30, 60, 200] }).collect();
+        let yuv = openh264::formats::YUVBuffer::from_rgb_source(openh264::formats::RgbSliceU8::new(&rgb, (w, h)));
+        let stream = enc.encode(&yuv).unwrap().to_vec();
+
+        let mut mf = super::mf::MfDecoder::new(&[], w as u32, h as u32).unwrap();
+        let mut out = Vec::new();
+        mf.decode(&stream, 1.25, Colors::default(), &mut out).unwrap();
+        if out.is_empty() {
+            // MFT may hold the first frame until another input or flush.
+            let stream2 = enc.encode(&yuv).unwrap().to_vec();
+            mf.decode(&stream2, 1.29, Colors::default(), &mut out).unwrap();
+        }
+        assert!(!out.is_empty(), "MF H.264 decoder returned no frames");
+        let (pts, img) = &out[0];
+        assert!((*pts - 1.25).abs() < 0.01, "pts={pts}");
+        assert_eq!(img.size, [w, h]);
+        assert!(img.pixels[4 * w + 4].r() > 170, "left pixel={:?}", img.pixels[4 * w + 4]);
+        assert!(img.pixels[4 * w + w - 4].b() > 150, "right pixel={:?}", img.pixels[4 * w + w - 4]);
     }
 }
