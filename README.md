@@ -24,8 +24,9 @@
   </p>
 </div>
 
-> **ErlikLyrics Companion (Minecraft 26.2 Fabric):**
-> Bu fork, **[Er1ikHan/ErlikLyrics](https://github.com/Er1ikHan/ErlikLyrics)** ([Modrinth](https://modrinth.com/mod/erliklyrics)) senkronize şarkı sözü moduyla tam uyumlu çalışacak şekilde hazırlanmış `ytm-rs` eşlikçi deposudur (`GPL-3.0`). Dahili **Discord Rich Presence**, yerel `.json.gz` söz önbelleği paylaşımı, 3 katmanlı söz/otomatik YouTube altyazı desteği ve tüm ek özellikler için **[ERLIKLYRICS.md](ERLIKLYRICS.md)** ve **[Releases](https://github.com/Er1ikHan/ytm-rs/releases)** sayfasına bakın.
+> **YouTube + YouTube Music Dual Mode & ErlikLyrics Companion (v0.5.0-erlik):**
+> Bu fork, **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** (**GPL-3.0**) temel alınarak **%100 native Rust / egui / OpenH264** tam **YouTube modu** (açılışta **YouTube / YouTube Music** seçimi, anlık kenar çubuğu geçişi, Ana Sayfa, Abonelikler, Kitaplık, tam YouTube Arama, Kanal sayfaları, orijinal YouTube İzleme ekranı), bağımsız her zaman üstte **Pop-Out PiP** video penceresi, çift modlu **Discord Rich Presence** (`Watching` / `Listening`) ve yalnızca YouTube Music modunda çalışan **ErlikLyrics SMTC izolasyonu** eklenerek hazırlanmıştır.
+> - **ErlikLyrics Mod (Modrinth):** https://modrinth.com/mod/erliklyrics · **GitHub:** https://github.com/Er1ikHan/ErlikLyrics · **Detaylar:** [ERLIKLYRICS.md](ERLIKLYRICS.md) · **İndir:** [Releases](https://github.com/Er1ikHan/ytm-rs/releases)
 
 <p align="center">
   <img src="docs/readme/v3/hero.webp" alt="ytm-rs playing the cure by Olivia Rodrigo with synced lyrics in the Apple Music theme, in front of the Home page, with the mini player floating over both" width="100%">

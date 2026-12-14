@@ -1,55 +1,65 @@
-# ytm-rs + ErlikLyrics Companion Integration (Minecraft 26.2 Fabric)
+# ytm-rs Dual Mode (YouTube + YouTube Music) & ErlikLyrics Companion
 
-Bu depo, **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** (**GPL-3.0**) masaüstü YouTube Music istemcisinin **Er1ikHan** tarafından sağlanan **Minecraft 26.2 Fabric** senkronize şarkı sözü modu **[ErlikLyrics](https://github.com/Er1ikHan/ErlikLyrics)** için hazırlanmış eşlikçi sürümü ve dokümantasyonudur.
+Bu depo, **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** (**GPL-3.0**) native masaüstü istemcisinin **Er1ikHan** tarafından **tam native YouTube modu**, **Pop-Out PiP** video penceresi, çift modlu **Discord Rich Presence** ve **Minecraft 26.2 Fabric** senkronize şarkı sözü modu **[ErlikLyrics](https://github.com/Er1ikHan/ErlikLyrics)** tam uyumluluğu ile genişletilmiş sürümüdür.
 
 > **Önemli Bağlantılar / Official Links**
 > - **ErlikLyrics Mod (Modrinth):** https://modrinth.com/mod/erliklyrics
 > - **ErlikLyrics Mod (GitHub):** https://github.com/Er1ikHan/ErlikLyrics
-> - **ytm-rs Companion Repo (GitHub):** https://github.com/Er1ikHan/ytm-rs
+> - **ytm-rs Dual Mode Repo (GitHub):** https://github.com/Er1ikHan/ytm-rs
 > - **Upstream ytm-rs:** https://github.com/grapedjuice/ytm-rs (GPL-3.0)
 > - **Temel Alınan Minecraft Modu:** LyricsPlus by FRK (MIT)
 
 ---
 
-## Neden `ytm-rs` + `ErlikLyrics`?
+## `v0.5.0-erlik` ile Gelen Yeni Özellikler (YouTube Desteği)
 
-Electron tabanlı masaüstü oynatıcılar yüksek bellek tüketirken ve şarkı geçişlerinde / otomatik altyazılarda senkron sorunları çıkarırken, **Rust + egui + rodio** mimarili **`ytm-rs`** hem ~130 MB bellek kullanımıyla son derece hafiftir hem de **ErlikLyrics** ile uçtan uca uyumlu çalışır:
+### 1. Açılışta Mod Seçimi & Anlık Kenar Çubuğu Geçişi
+- Uygulama her açılışta **YouTube** veya **YouTube Music** modunu soran modern açılış ekranıyla başlar ("seçimi hatırla" kilidi olmadan her açılışta sorar).
+- Uygulama açıkken kapatmaya gerek kalmadan sol kenar çubuğunun üstündeki **Music | YouTube** seçicisinden tek tıkla modlar arasında anında geçiş yapılabilir.
 
-### 1. `ytm-rs` Tarafında Yerleşik Kullanılan Özellikler
-- **Yerel Windows SMTC Yayını:** Çalan parça adı, sanatçı, oynatma durumu ve gerçek zamanlı pozisyon bilgisini Windows System Media Transport Controls üzerinden anında yayınlar.
-- **Dahili Discord Rich Presence (`src/discord.rs`):** Ayrı bir eklenti gerektirmeden çalan şarkıyı, sanatçıyı ve süreyi Discord profilinizde canlı gösterir.
-- **Yerel `.json.gz` Şarkı Sözü Önbelleği:** `ytm-rs` tarafından indirilen senkronize şarkı sözleri yerel diskte `.json.gz` formatında önbelleğe alınır; **ErlikLyrics** bu önbelleği doğrudan okuyarak sıfır gecikmeyle gösterir.
-- **Hafif Rust / egui / rodio Motoru:** Oyun açıkken FPS ve RAM kullanımını olumsuz etkilemez.
+### 2. %100 Native Rust + `egui` + `OpenH264` YouTube Modu (`src/ytweb.rs`, `src/ui/youtube.rs`)
+Tarayıcı veya WebView kullanmadan doğrudan YouTube'un `InnerTube WEB` API'sini mevcut Google oturum çerezleriyle (`SAPISIDHASH`) çalıştırır:
+- **Ana Sayfa (`FEwhat_to_watch`):** Oturum açıldığında kişisel YouTube ana akışı; anonim kullanımda otomatik yerel popüler videolar yedeği ve sayfalama (*Daha Fazla Yükle*).
+- **Abonelikler (`FEsubscriptions`):** Abone olunan kanalların güncel video akışı.
+- **YouTube Kitaplığı:** **Geçmiş** (`FEhistory`), **Daha Sonra İzle** (`VLWL`), **Beğenilen Videolar** (`VLLL`) ve **Oynatma Listeleri** (`FEplaylist_aggregation`).
+- **Tam YouTube Araması:** Müzik filtresi olmadan tüm YouTube'da **Tümü**, **Videolar**, **Kanallar** ve **Oynatma Listeleri** filtreleriyle arama.
+- **Kanal Sayfaları (`UC...`):** Kanal başlığı, abone sayısı, avatar/banner, açıklama ve kanal video akışı.
+- **Orijinal YouTube İzleme Deneyimi (`Page::YtWatch`):** Bir videoya tıklandığında video doğrudan açık olarak sol sütunda 16:9 canlı OpenH264 oynatıcı, seek/ses kontrolleri, **Sadece Ses / Videoyu Aç** geçişi, **Pop-Out PiP**, tam ekran, video açıklaması ve **Yorumlar**; sağ sütunda ise **Sıradaki / Önerilen Videolar** listesi açılır.
 
-### 2. `ErlikLyrics` Tarafında Eklenen Ekstra Yetenekler
-- **3 Katmanlı Akıllı Söz & Otomatik Altyazı Motoru (`YtmRsClient`):**
-  1. **Katman 1 — `ytm-rs` `.json.gz` Disk Önbelleği + Better Lyrics Proxy & Unison:** `videoId` tabanlı senkronize sözleri çeker; TTML içindeki `x-translation` / `x-roman` bloklarını ayıklayarak temiz HUD satırları sunar.
-  2. **Katman 2 — Çoklu Aday LRCLIB Eşleştirme & Speed-Edit Ölçekleme:** `feat.`, `prod.` ve parantez etiketlerini temizler; hayran yüklemelerini (`Artist - Title`) ayırır; `Sped Up` / `Slowed` / `Nightcore` sürümleri için zaman damgalarını otomatik yeniden ölçekler ve LRCLIB'in hatalı `approx` tahmini satırlarını eler.
-  3. **Katman 3 — YouTube Resmi & Otomatik Oluşturulan Altyazı (CC / ASR):** Hiçbir şarkı sözü veritabanında kaydı bulunmayan parçalarda YouTube Innertube üzerinden resmi altyazıları veya Google'ın otomatik konuşmadan metne (Auto-Caption, `fmt=json3`) altyazılarını çekip senkronize eder.
-- **Melodi / Enstrümantal Boşluk Koruması (`withMelodyGaps`):** 10 saniyeyi aşan sözsüz / melodi bölümlerinde `5500 ms` sonrasında eski satırı temizleyerek ekranda takılı kalmasını engeller.
-- **`playbackRate` + `sampledAt` Ekstrapolasyonu:** Oynatma hızı ve SMTC / HTTP köprüsü örnekleme farklarını milisaniye hassasiyetinde telafi eder.
-- **Şarkıya Özel Kalıcı Offset (`TrackOffsets`):** Oyun içinden `[` ve `]` tuşlarıyla parça başına `-30000 ms` ile `+30000 ms` arası ince ayar yapılabilir (`config/lyricsplus/offsets.json`).
-- **Windows SMTC + Yerel HTTP Köprüsü (`127.0.0.1:8974`):** `ytm-rs` / `ytm-rs.exe` oturumlarını otomatik tanır ve `/update`, `/captions`, `/status` uç noktalarını destekler.
+### 3. Bağımsız Her Zaman Üstte Pop-Out PiP Penceresi
+- Oynatma çubuğundan veya YouTube izleme ekranından tek tıkla açılan **bağımsız yüzen (Always-on-Top) Pop-Out PiP penceresi** (`egui` secondary viewport).
+- Sürükleyip yeniden boyutlandırılabilir, çift tıkla veya üst bar butonundan ana pencereye geri döner; ana uygulama simge durumuna küçültülse bile video kare çözme ve oynatma kesintisiz devam eder.
+
+### 4. Çift Modlu Discord Rich Presence (`src/discord.rs`)
+Discord RPC her iki modda da otomatik uyarlanır:
+- **YouTube Music Modunda:** `Listening to ...` durumu ve **`Listen on YouTube Music`** (`music.youtube.com/watch?v=...`) bağlantısı.
+- **YouTube Modunda:** `Watching ...` durumu (`ActivityType::Watching`) ve **`Watch on YouTube`** (`youtube.com/watch?v=...`) bağlantısı.
+
+### 5. `ErlikLyrics` & Windows SMTC İzolasyonu
+- Windows SMTC medya yayını **yalnızca YouTube Music modunda** aktiftir (`AppMode::Music`).
+- **YouTube moduna geçildiğinde Windows SMTC otomatik kapatılır**; böylece YouTube videosu izlerken Minecraft içindeki **[ErlikLyrics](https://github.com/Er1ikHan/ErlikLyrics)** moduna yanlış video başlığı veya şarkı sözü düşmez. YouTube Music moduna dönüldüğünde SMTC ve `ErlikLyrics` entegrasyonu anında kaldığı yerden devam eder.
+
+---
+
+## `ErlikLyrics` + `ytm-rs` Müzik Özellikleri (Korunan Yetenekler)
+- **Yerel `.json.gz` Şarkı Sözü Önbelleği Paylaşımı:** `ytm-rs` tarafından önbelleğe alınan senkronize sözler `ErlikLyrics` tarafından sıfır gecikmeyle okunur.
+- **3 Katmanlı Söz & YouTube Otomatik Altyazı Motoru (`YtmRsClient`):** Better Lyrics Proxy (`videoId`) + Unison, akıllı LRCLIB eşleştirme (`Sped Up` / `Slowed` ölçekleme, `approx` elemesi) ve YouTube CC / Google Auto-Caption (`ASR`).
+- **Kayma Önleme:** `10s+` melodi boşluk temizliği, `playbackRate` ekstrapolasyonu ve `[` / `]` tuşlarıyla şarkıya özel kalıcı `±30000 ms` offset kaydı.
 
 ---
 
 ## Hızlı Kurulum (Windows)
 
-1. **YouTube Music Uygulaması (`ytm-rs`):**
-   - [Releases](https://github.com/Er1ikHan/ytm-rs/releases) sayfasından `ytm-rs-setup-0.4.2.exe` kurulum dosyasını indirip kurun ve YouTube Music hesabınızla şarkı başlatın.
+1. **YouTube + YouTube Music Uygulaması (`ytm-rs`):**
+   - [Releases](https://github.com/Er1ikHan/ytm-rs/releases) sayfasından güncel `ytm-rs-0.5.0-erlik-windows-x64.zip` paketini veya kurulum dosyasını indirip çalıştırın.
 2. **Minecraft Modu (`ErlikLyrics`):**
-   - [Modrinth](https://modrinth.com/mod/erliklyrics) veya [GitHub Releases](https://github.com/Er1ikHan/ErlikLyrics/releases) sayfasından `ErlikLyrics-1.0.0+mc26.2.jar` dosyasını indirin.
-   - **Minecraft 26.2** + **Fabric Loader (`>=0.18.0`)** + **Fabric API** + **Java 25+** ile `.minecraft/mods` klasörüne ekleyin.
+   - [Modrinth](https://modrinth.com/mod/erliklyrics) veya [GitHub Releases](https://github.com/Er1ikHan/ErlikLyrics/releases) sayfasından `ErlikLyrics-1.0.0+mc26.2.jar` dosyasını indirip Minecraft 26.2 Fabric (`mods/`) klasörüne ekleyin.
 
 ---
 
-## English Overview
+## English Summary
 
-This fork maintains **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** (**GPL-3.0**) alongside Windows releases and companion documentation for **[ErlikLyrics](https://github.com/Er1ikHan/ErlikLyrics)** ([Modrinth](https://modrinth.com/mod/erliklyrics)), a **Minecraft 26.2 Fabric** synced lyrics mod based on **LyricsPlus** (MIT) by **FRK**.
-
-### What Works Out of the Box Together
-- **From `ytm-rs` (Rust + egui + rodio):** Native Windows SMTC media/position updates, built-in **Discord Rich Presence** (`src/discord.rs`), lightweight ~130 MB memory footprint, and local `.json.gz` synced lyric caching.
-- **From `ErlikLyrics`:** 3-tier fallback pipeline (`.json.gz` disk cache -> Better Lyrics Proxy `videoId` & Unison with TTML `x-translation`/`x-roman` stripping -> multi-candidate LRCLIB with `feat.` cleanup, fan-upload splitting, `Sped Up`/`Slowed`/`Nightcore` retiming, and `approx` rejection -> YouTube official & auto-generated CC/ASR `fmt=json3`), `>10s` instrumental gap clearing, `playbackRate` + `sampledAt` extrapolation, persistent per-track offsets (`±30000 ms` in `offsets.json`), and a local HTTP bridge (`127.0.0.1:8974`).
+This fork extends **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** (**GPL-3.0**) with a **100% native Rust / egui / OpenH264 YouTube Mode**, a startup mode chooser asking **YouTube** vs **YouTube Music** on every launch, an instant sidebar mode toggle, an independent Always-on-Top **Pop-Out PiP** video window (`show_viewport_immediate`), dual **Discord Rich Presence** (`Watching` on YouTube / `Listening` on YouTube Music), and automatic **Windows SMTC isolation** so Minecraft's **[ErlikLyrics](https://github.com/Er1ikHan/ErlikLyrics)** ([Modrinth](https://modrinth.com/mod/erliklyrics)) only activates for **YouTube Music** and ignores regular YouTube videos.
 
 ---
 

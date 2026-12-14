@@ -173,7 +173,7 @@ impl App {
 
     /// The setting as the default for a new play: songs rather than their music videos.
     pub(super) fn allows_song_versions(&self) -> bool {
-        self.play_songs && !self.show_video && !self.jam.active()
+        self.app_mode == super::AppMode::Music && self.play_songs && !self.show_video && !self.jam.active()
     }
 
     fn wants_song_version(&self, t: &Track) -> bool {
@@ -189,7 +189,7 @@ impl App {
     /// The current track as its song version, following the switch's choice for this play
     /// before the setting.
     fn song_of_current(&self, t: &Track) -> Option<Track> {
-        as_song_version(self.play_songs, self.show_video, self.video_choice(), t.music_video, self.jam.active()).then(|| t.clone())
+        (self.app_mode == super::AppMode::Music && as_song_version(self.play_songs, self.show_video, self.video_choice(), t.music_video, self.jam.active())).then(|| t.clone())
     }
 
     /// The Song/Video switch's choice for the current track, if one was picked this play.
@@ -204,7 +204,11 @@ impl App {
     /// Whether the current play shows video rather than its song: the switch's choice for
     /// it, or the setting.
     fn video_on(&self) -> bool {
-        video_on(self.show_video, self.video_choice())
+        if self.app_mode == super::AppMode::YouTube {
+            !self.yt_state.audio_only
+        } else {
+            video_on(self.show_video, self.video_choice())
+        }
     }
 
     pub(super) fn playing(&self) -> bool {
@@ -608,7 +612,7 @@ impl App {
 
     /// Where the current track is: where it's to start from when it's waiting to (a
     /// switch made while paused), or the player's position.
-    fn current_at(&self) -> Duration {
+    pub(super) fn current_at(&self) -> Duration {
         self.resume_at.unwrap_or_else(|| self.audio.status.position())
     }
 
@@ -719,7 +723,9 @@ impl App {
         self.playing_as = carried.clone().map(|song| PlayingAs { generation: self.generation, listed: track.id.clone(), song });
         self.backend.request(Req::Play { video_id: track.id.clone(), generation: self.generation, at: from, report, song_of, song: carried.map(Box::new) });
         self.show_in_media(&shown);
-        if let Some(m) = &mut self.media {
+        if self.app_mode == super::AppMode::Music
+            && let Some(m) = &mut self.media
+        {
             m.start(from);
         }
         // Background art follows the track; lyrics and segments, what plays.
@@ -755,6 +761,9 @@ impl App {
     /// The playing track's title, artist and length for the system's media controls,
     /// with the listed track's art (what the app shows too).
     pub(super) fn show_in_media(&mut self, shown: &Track) {
+        if self.app_mode == super::AppMode::YouTube {
+            return;
+        }
         let Some(track) = self.current().cloned() else { return };
         let Some(m) = &mut self.media else { return };
         // Windows fetches a cover URL on its own, through its own proxy setting only.

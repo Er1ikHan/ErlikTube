@@ -2085,7 +2085,7 @@ pub(super) fn set_video_quality(app: &mut App, height: u32) {
 /// step with what's playing.
 pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::model::Track) -> Option<egui::TextureHandle> {
     // Nothing to show it on: `logic` has stopped the decoder and it stays stopped.
-    if app.window_hidden || (app.mini.busy() && !super::mini::video_active()) {
+    if (app.window_hidden && !app.pip_popup_open) || (app.mini.busy() && !super::mini::video_active() && !app.pip_popup_open) {
         return None;
     }
     if app.video.as_ref().is_none_or(|(id, _)| *id != track.id) {

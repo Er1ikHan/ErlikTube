@@ -54,6 +54,9 @@ mod undo;
 mod vector;
 mod wheel;
 mod widgets;
+mod youtube;
+
+pub use crate::ytweb::YtLibKind;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -80,6 +83,13 @@ use dev::{dev_screenshot, dev_var};
 use dialogs::text_field;
 pub use queue::Repeat;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum AppMode {
+    #[default]
+    Music,
+    YouTube,
+}
+
 #[derive(Clone, PartialEq, Hash, Debug)]
 pub enum Page {
     Home,
@@ -98,6 +108,13 @@ pub enum Page {
     Transfer,
     /// Listen together.
     Jam,
+    /// Native YouTube browsing & watching mode.
+    YtHome,
+    YtSubscriptions,
+    YtLibrary(YtLibKind),
+    YtSearch(String),
+    YtChannel(String),
+    YtWatch(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Hash, Debug)]
@@ -1127,6 +1144,12 @@ pub struct App {
     smoke: Option<String>,
     /// The one part of egui's memory that's saved (see `save`).
     zoom: f32,
+    app_mode: AppMode,
+    /// Always asks at startup: YouTube vs YouTube Music.
+    startup_picker_open: bool,
+    /// Independent Always-on-Top Pop-Out video window.
+    pub(super) pip_popup_open: bool,
+    pub(super) yt_state: youtube::YtState,
 }
 
 /// Longest crossfade offered, in seconds.
@@ -1603,6 +1626,10 @@ impl App {
             smoke: None,
             zoom: 1.0,
             home_mood: false,
+            app_mode: AppMode::Music,
+            startup_picker_open: std::env::var_os("YTM_SMOKE").is_none(),
+            pip_popup_open: false,
+            yt_state: Default::default(),
         };
         app.queue.hide_explicit = hide_explicit;
         app.find.hide_explicit = hide_explicit;
@@ -1736,6 +1763,35 @@ impl App {
 
     // ---------------------------------------------------------------- navigation
 
+    pub(super) fn switch_mode(&mut self, mode: AppMode) {
+        self.app_mode = mode;
+        self.np_open = false;
+        self.settings_open = false;
+        match mode {
+            AppMode::YouTube => {
+                if let Some(m) = &mut self.media {
+                    m.set_enabled(false);
+                }
+                if !matches!(self.page, Page::YtHome | Page::YtSubscriptions | Page::YtLibrary(_) | Page::YtSearch(_) | Page::YtChannel(_) | Page::YtWatch(_)) {
+                    self.go(Page::YtHome);
+                }
+            }
+            AppMode::Music => {
+                if let Some(m) = &mut self.media {
+                    m.set_enabled(self.media_controls);
+                }
+                if self.media_controls
+                    && let Some(t) = self.playing_track().cloned()
+                {
+                    self.show_in_media(&t);
+                }
+                if matches!(self.page, Page::YtHome | Page::YtSubscriptions | Page::YtLibrary(_) | Page::YtSearch(_) | Page::YtChannel(_) | Page::YtWatch(_)) {
+                    self.go(Page::Home);
+                }
+            }
+        }
+    }
+
     fn go(&mut self, page: Page) {
         // An episode's show stands where a song's artist does; it opens as the playlist it is.
         let page = match page {
@@ -1814,7 +1870,7 @@ impl App {
     /// The search box holds the query of the search page you're on, and is empty elsewhere.
     fn reset_search(&mut self) {
         self.search_text = match &self.page {
-            Page::Search(q) => q.clone(),
+            Page::Search(q) | Page::YtSearch(q) => q.clone(),
             _ => String::new(),
         };
         self.suggestions = Default::default();
@@ -1877,6 +1933,48 @@ impl App {
                 None
             }
             Page::Library(_) if self.logged_in => Some(Req::Library),
+            Page::YtHome => {
+                self.yt_state.home_loading = true;
+                self.yt_state.home_error = None;
+                Some(Req::YtHome { continuation: None })
+            }
+            Page::YtSubscriptions => {
+                if self.logged_in {
+                    self.yt_state.subs_loading = true;
+                    self.yt_state.subs_error = None;
+                    Some(Req::YtSubscriptions { continuation: None })
+                } else {
+                    None
+                }
+            }
+            Page::YtLibrary(kind) => {
+                if self.logged_in {
+                    self.yt_state.lib_loading = true;
+                    self.yt_state.lib_error = None;
+                    Some(Req::YtLibrary { kind: *kind, continuation: None })
+                } else {
+                    None
+                }
+            }
+            Page::YtSearch(q) if self.yt_state.search_query != *q || self.yt_state.search_results.is_none() => {
+                self.yt_state.search_query = q.clone();
+                self.yt_state.search_loading = true;
+                self.yt_state.search_error = None;
+                self.yt_state.search_results = None;
+                Some(Req::YtSearch { query: q.clone(), filter: self.yt_state.search_filter, continuation: None })
+            }
+            Page::YtChannel(id) if self.yt_state.channel_id != *id || self.yt_state.channel.is_none() => {
+                self.yt_state.channel_id = id.clone();
+                self.yt_state.channel_loading = true;
+                self.yt_state.channel_error = None;
+                Some(Req::YtChannel { id: id.clone(), continuation: None })
+            }
+            Page::YtWatch(vid) if self.yt_state.watch_id != *vid || self.yt_state.watch.is_none() => {
+                self.yt_state.watch_id = vid.clone();
+                self.yt_state.watch_loading = true;
+                self.yt_state.watch_error = None;
+                Some(Req::YtWatch { video_id: vid.clone() })
+            }
             _ => None,
         };
         // The spinner is only for a page with nothing to show yet.
@@ -1892,6 +1990,13 @@ impl App {
             Page::Library(LibTab::Saved) => self.opened(LIBRARY_SONGS).is_some(),
             Page::Library(LibTab::Downloads) => true,
             Page::Library(_) => self.library.is_some(),
+            Page::YtHome => self.yt_state.home.is_some(),
+            Page::YtSubscriptions => self.yt_state.subscriptions.is_some(),
+            Page::YtLibrary(YtLibKind::Playlists) => self.yt_state.lib_playlists.is_some(),
+            Page::YtLibrary(k) => self.yt_state.feed_for(*k).is_some(),
+            Page::YtSearch(q) => self.yt_state.search_query == *q && self.yt_state.search_results.is_some(),
+            Page::YtChannel(id) => self.yt_state.channel.as_ref().is_some_and(|c| c.id == *id),
+            Page::YtWatch(_) => true,
             _ => false,
         };
         let coming = self.page_list().is_some_and(|id| self.lists.loading(id));
@@ -2322,7 +2427,9 @@ impl eframe::App for App {
         hotkeys::poll(self, ctx, frame);
         // System media controls and taskbar buttons follow the player however it changed.
         let playing = self.playing() || self.buffering;
-        if let Some(m) = &mut self.media {
+        if self.app_mode == AppMode::Music
+            && let Some(m) = &mut self.media
+        {
             // Play and pause from the OS skip the frame while they'd do what `toggle` does.
             m.set_direct(self.queue.index.is_some() && self.resume_at.is_none() && !self.jam.guest());
             // Not for a song shown without loading, while the last one may still be stopping.
@@ -2442,7 +2549,7 @@ impl eframe::App for App {
             self.drop_cover_clip(now);
         }
         // Picture in picture goes on with the video, on the way there and back included.
-        if (self.window_hidden || (self.mini.busy() && !mini::video_active())) && self.video.take().is_some() {
+        if (self.window_hidden || (self.mini.busy() && !mini::video_active())) && !self.pip_popup_open && self.video.take().is_some() {
             self.video_frame = None;
             self.glow = None;
             self.restore_art();
@@ -2500,8 +2607,10 @@ impl eframe::App for App {
         .min(1.0);
         let np_transition = (self.np_open && np_progress < 1.0) || (!self.np_open && np_progress > 0.0);
         if self.window_hidden {
-            // In the tray or minimized: nothing to draw, only the player bookkeeping.
-            if playing || self.buffering {
+            // In the tray or minimized: nothing to draw, unless Pop-Out PiP is open.
+            if self.pip_popup_open && playing {
+                pace::repaint_after(ctx, Duration::from_millis(16));
+            } else if playing || self.buffering {
                 ctx.request_repaint_after(Duration::from_millis(1000));
             }
         } else if np_transition {
@@ -2535,6 +2644,7 @@ impl eframe::App for App {
         let now = ctx.input(|i| i.time);
         self.sync_ratings(&ctx, now);
         recognize::popout(self, &ctx);
+        youtube::pip_popup(self, &ctx, now);
         // In the tray, or minimized: nothing would be seen, so nothing is drawn. eframe skips
         // a minimized window itself, but not one hidden in the tray (it can't tell on Windows
         // or X11), and would otherwise draw the whole window, background and glass included,
@@ -2902,6 +3012,7 @@ impl eframe::App for App {
         } else {
             dev_screenshot(&ctx, now);
         }
+        youtube::startup_picker(self, &ctx);
         // Whether anything took the autoscroll's nudge, and its marker over everything.
         self.autoscroll.after_frame(&ctx);
         // Last, so it wins over whatever pointer a hover asked for.

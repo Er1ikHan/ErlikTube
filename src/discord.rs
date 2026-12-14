@@ -204,14 +204,17 @@ pub struct Presence {
     pub paused: bool,
     /// The share link of the Listen together room we're in.
     pub jam: Option<String>,
+    /// Playing in native YouTube mode (`Watching` + `youtube.com` URLs) vs Music (`Listening`).
+    pub is_youtube: bool,
 }
 
 impl Presence {
     fn url(&self, page: Page) -> Option<String> {
+        let host = if self.is_youtube { "https://www.youtube.com" } else { "https://music.youtube.com" };
         match page {
             Page::None => None,
-            Page::Song => Some(format!("https://music.youtube.com/watch?v={}", self.video_id)),
-            Page::Artist => self.artist_id.as_ref().map(|id| format!("https://music.youtube.com/channel/{id}")),
+            Page::Song => Some(format!("{host}/watch?v={}", self.video_id)),
+            Page::Artist => self.artist_id.as_ref().map(|id| format!("{host}/channel/{id}")),
             Page::Album => self.album_id.as_ref().map(|id| format!("https://music.youtube.com/browse/{id}")),
             Page::Jam => self.jam.clone(),
         }
@@ -258,6 +261,7 @@ pub struct Card {
     /// Start and end, Unix ms.
     pub times: Option<(i64, Option<i64>)>,
     pub buttons: Vec<(&'static str, String)>,
+    pub is_youtube: bool,
 }
 
 impl Card {
@@ -302,7 +306,8 @@ impl Card {
         let mut buttons: Vec<(&'static str, String)> = Vec::new();
         for page in prefs.buttons.into_iter().filter(|_| prefs.show_buttons) {
             if let Some(url) = p.url(page).filter(|u| buttons.iter().all(|(_, b)| b != u)) {
-                buttons.push((page.button(), url));
+                let label = if p.is_youtube && page == Page::Song { "Watch on YouTube" } else { page.button() };
+                buttons.push((label, url));
             }
         }
         Self {
@@ -314,6 +319,7 @@ impl Card {
             art_url,
             times: (prefs.progress && !p.paused).then_some((p.start_ms, p.end_ms)),
             buttons,
+            is_youtube: p.is_youtube,
         }
     }
 
@@ -324,7 +330,7 @@ impl Card {
     /// Whether Discord already shows `other`. The clock moves on while a song plays, so
     /// only a jump of 2 s or more is a real seek.
     pub fn same(&self, other: &Self) -> bool {
-        let Self { name, status, lines, art, art_url, badge, times, buttons } = self;
+        let Self { name, status, lines, art, art_url, badge, times, buttons, is_youtube } = self;
         let near = |a: i64, b: i64| (a - b).abs() < 2000;
         let near_end = |a: Option<i64>, b: Option<i64>| match (a, b) {
             (Some(a), Some(b)) => near(a, b),
@@ -342,6 +348,7 @@ impl Card {
             && *art_url == other.art_url
             && *badge == other.badge
             && *buttons == other.buttons
+            && *is_youtube == other.is_youtube
     }
 
     /// The member list's "Listening to …": the line picked in Settings, or both lines
@@ -441,7 +448,8 @@ fn run(id: &str, rx: Receiver<Option<Card>>) {
 }
 
 fn activity(c: &Card) -> Activity<'_> {
-    let mut a = Activity::new().activity_type(ActivityType::Listening).status_display_type(match c.status {
+    let kind = if c.is_youtube { ActivityType::Watching } else { ActivityType::Listening };
+    let mut a = Activity::new().activity_type(kind).status_display_type(match c.status {
         Status::Name => StatusDisplayType::Name,
         Status::Line1 | Status::Both => StatusDisplayType::Details,
         Status::Line2 => StatusDisplayType::State,
@@ -512,6 +520,7 @@ mod tests {
             end_ms: Some(200_000),
             paused: false,
             jam: None,
+            is_youtube: false,
         }
     }
 
@@ -714,5 +723,15 @@ mod tests {
     fn prefs_saved_before_a_field_existed_still_load() {
         let p: Prefs = serde_json::from_str(r#"{"when_paused":true}"#).unwrap();
         assert_eq!(p, Prefs { when_paused: true, ..Prefs::default() });
+    }
+
+    #[test]
+    fn youtube_mode_uses_watching_and_youtube_urls() {
+        let p = Presence { is_youtube: true, ..song() };
+        let c = Card::new(&p, &Prefs::default());
+        assert!(c.is_youtube);
+        assert_eq!(c.buttons, vec![("Watch on YouTube", "https://www.youtube.com/watch?v=v1".to_owned())]);
+        let a = serde_json::to_value(activity(&c)).unwrap();
+        assert_eq!(a["type"], 3);
     }
 }

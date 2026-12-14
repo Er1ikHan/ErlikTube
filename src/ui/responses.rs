@@ -19,8 +19,9 @@ use super::{Action, App, Dialog, HomeState, LibTab, Page, PlayingAs, Repeat, Sle
 impl App {
     pub(super) fn pump(&mut self, ctx: &egui::Context, now: f64) {
         let cover = self.media_cover.lock().unwrap().take();
-        // The listed track's art.
-        if let Some((id, file)) = cover
+        // The listed track's art (YouTube Music mode only; ErlikLyrics isolation).
+        if self.app_mode == super::AppMode::Music
+            && let Some((id, file)) = cover
             && self.current().is_some_and(|t| t.id == id)
             && let Some(m) = &mut self.media
         {
@@ -101,13 +102,17 @@ impl App {
                     if on != self.queue.shuffled() {
                         self.toggle_shuffle();
                     }
-                    if let Some(m) = &mut self.media {
+                    if self.app_mode == super::AppMode::Music
+                        && let Some(m) = &mut self.media
+                    {
                         m.resend_shuffle();
                     }
                 }
                 MediaControlEvent::SetLoopStatus(status) => {
                     self.queue.repeat = crate::media::repeat_from_os(status);
-                    if let Some(m) = &mut self.media {
+                    if self.app_mode == super::AppMode::Music
+                        && let Some(m) = &mut self.media
+                    {
                         m.resend_repeat();
                     }
                 }
@@ -965,6 +970,153 @@ impl App {
             }
             Resp::Reachable(_) => {}
             Resp::Offline => self.on_offline(None),
+            Resp::YtHome { append, res } => {
+                self.yt_state.home_loading = false;
+                match res {
+                    Ok(feed) => {
+                        if append && let Some(prev) = &mut self.yt_state.home {
+                            for v in feed.videos {
+                                if !prev.videos.iter().any(|x| x.id == v.id) {
+                                    prev.videos.push(v);
+                                }
+                            }
+                            prev.continuation = feed.continuation;
+                        } else {
+                            self.yt_state.home = Some(feed);
+                        }
+                        self.yt_state.home_error = None;
+                    }
+                    Err(e) => self.yt_state.home_error = Some(e),
+                }
+            }
+            Resp::YtSubscriptions { append, res } => {
+                self.yt_state.subs_loading = false;
+                match res {
+                    Ok(feed) => {
+                        if append && let Some(prev) = &mut self.yt_state.subscriptions {
+                            for v in feed.videos {
+                                if !prev.videos.iter().any(|x| x.id == v.id) {
+                                    prev.videos.push(v);
+                                }
+                            }
+                            prev.continuation = feed.continuation;
+                        } else {
+                            self.yt_state.subscriptions = Some(feed);
+                        }
+                        self.yt_state.subs_error = None;
+                    }
+                    Err(e) => self.yt_state.subs_error = Some(e),
+                }
+            }
+            Resp::YtLibrary { kind, append, res } => {
+                self.yt_state.lib_loading = false;
+                match res {
+                    Ok(feed) => {
+                        if append && let Some(prev) = self.yt_state.feed_for_mut(kind) {
+                            for v in feed.videos {
+                                if !prev.videos.iter().any(|x| x.id == v.id) {
+                                    prev.videos.push(v);
+                                }
+                            }
+                            prev.continuation = feed.continuation;
+                        } else {
+                            match kind {
+                                crate::ytweb::YtLibKind::History => self.yt_state.lib_history = Some(feed),
+                                crate::ytweb::YtLibKind::WatchLater => self.yt_state.lib_watch_later = Some(feed),
+                                crate::ytweb::YtLibKind::Liked => self.yt_state.lib_liked = Some(feed),
+                                crate::ytweb::YtLibKind::Playlists => {}
+                            }
+                        }
+                        self.yt_state.lib_error = None;
+                    }
+                    Err(e) => self.yt_state.lib_error = Some(e),
+                }
+            }
+            Resp::YtPlaylists { res } => {
+                self.yt_state.lib_loading = false;
+                match res {
+                    Ok(list) => {
+                        self.yt_state.lib_playlists = Some(list);
+                        self.yt_state.lib_error = None;
+                    }
+                    Err(e) => self.yt_state.lib_error = Some(e),
+                }
+            }
+            Resp::YtSearch { query, filter, append, res } => {
+                if query != self.yt_state.search_query || filter != self.yt_state.search_filter {
+                    return;
+                }
+                self.yt_state.search_loading = false;
+                match res {
+                    Ok(page) => {
+                        if append && let Some(prev) = &mut self.yt_state.search_results {
+                            for v in page.videos {
+                                if !prev.videos.iter().any(|x| x.id == v.id) {
+                                    prev.videos.push(v);
+                                }
+                            }
+                            for c in page.channels {
+                                if !prev.channels.iter().any(|x| x.id == c.id) {
+                                    prev.channels.push(c);
+                                }
+                            }
+                            for p in page.playlists {
+                                if !prev.playlists.iter().any(|x| x.id == p.id) {
+                                    prev.playlists.push(p);
+                                }
+                            }
+                            prev.continuation = page.continuation;
+                        } else {
+                            self.yt_state.search_results = Some(page);
+                        }
+                        self.yt_state.search_error = None;
+                    }
+                    Err(e) => self.yt_state.search_error = Some(e),
+                }
+            }
+            Resp::YtChannel { id, append, res } => {
+                if id != self.yt_state.channel_id {
+                    return;
+                }
+                self.yt_state.channel_loading = false;
+                match res {
+                    Ok(ch) => {
+                        if append && let Some(prev) = &mut self.yt_state.channel && prev.id == id {
+                            for v in ch.videos {
+                                if !prev.videos.iter().any(|x| x.id == v.id) {
+                                    prev.videos.push(v);
+                                }
+                            }
+                            prev.continuation = ch.continuation;
+                        } else {
+                            self.yt_state.channel = Some(ch);
+                        }
+                        self.yt_state.channel_error = None;
+                    }
+                    Err(e) => self.yt_state.channel_error = Some(e),
+                }
+            }
+            Resp::YtWatch { video_id, res } => {
+                if video_id != self.yt_state.watch_id {
+                    return;
+                }
+                self.yt_state.watch_loading = false;
+                match res {
+                    Ok(data) => {
+                        if let Some(v) = &data.video {
+                            if let Some(e) = self.queue.entries.iter_mut().find(|e| e.track.id == video_id && (e.track.title == video_id || e.track.artists.is_empty())) {
+                                let updated = v.into_track();
+                                e.track.title = updated.title;
+                                e.track.artists = updated.artists;
+                                e.track.thumbs = updated.thumbs;
+                            }
+                        }
+                        self.yt_state.watch = Some(data);
+                        self.yt_state.watch_error = None;
+                    }
+                    Err(e) => self.yt_state.watch_error = Some(e),
+                }
+            }
         }
     }
 

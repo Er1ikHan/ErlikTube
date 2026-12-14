@@ -65,6 +65,12 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             Page::Settings => {}
             Page::Transfer => super::transfer::page(app, ui, now),
             Page::Jam => super::jam::page(app, ui),
+            Page::YtHome => super::youtube::home(app, ui, now),
+            Page::YtSubscriptions => super::youtube::subscriptions(app, ui, now),
+            Page::YtLibrary(kind) => super::youtube::library(app, ui, *kind, now),
+            Page::YtSearch(q) => super::youtube::search(app, ui, q, now),
+            Page::YtChannel(id) => super::youtube::channel(app, ui, id, now),
+            Page::YtWatch(id) => super::youtube::watch(app, ui, id, now),
         }
         ui.add_space(40.0 + insets[1]);
     });
@@ -3986,6 +3992,7 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
         divider(ui);
         setting_row(ui, tr!("settings-media-controls"), Some(tr!("settings-media-controls-desc")), |ui| {
             if toggle(ui, &mut app.media_controls, tr!("settings-media-controls")).changed()
+                && app.app_mode == super::AppMode::Music
                 && let Some(m) = &mut app.media
             {
                 m.set_enabled(app.media_controls);

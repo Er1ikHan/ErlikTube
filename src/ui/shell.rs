@@ -605,7 +605,10 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         }
         ui.add_space(8.0);
         let logo = app.look().app.top_bar.clone();
-        let text_r = if logo.logo_text.is_empty() {
+        let yt_mode = app.app_mode == super::AppMode::YouTube;
+        let text_r = if yt_mode {
+            ui.label(egui::RichText::new("YouTube").font(theme::bold(22.0)).color(theme::text())).rect
+        } else if logo.logo_text.is_empty() {
             ui.label(egui::RichText::new("Music").font(theme::bold(22.0)).color(theme::text())).rect
         } else {
             logo_name(ui, &logo, app.accent_color())
@@ -616,11 +619,52 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         let resp = named(resp, crate::tr!("settings-home"));
         let resp = if clickable { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
         if resp.clicked() {
-            app.actions.push(Action::Go(Page::Home));
+            app.actions.push(Action::Go(if yt_mode { Page::YtHome } else { Page::Home }));
         }
     }
     ui.allocate_space(vec2(row_w, head.min_rect().height()));
-    ui.add_space(22.0);
+    ui.add_space(10.0);
+
+    // Quick mode switcher pill right under the brand header (switches without closing).
+    let switch_h = 30.0;
+    let switch_r = Rect::from_min_size(pos2(ui.cursor().left() + item.side_margin, ui.cursor().top()), vec2((ui.available_width() - 2.0 * item.side_margin).max(36.0), switch_h));
+    ui.allocate_space(vec2(ui.available_width(), switch_h));
+    let mut mode_pick: Option<super::AppMode> = None;
+    if collapsed && !item.rail_labels {
+        let next_m = if app.app_mode == super::AppMode::YouTube { super::AppMode::Music } else { super::AppMode::YouTube };
+        let label = if next_m == super::AppMode::YouTube { "YouTube Moduna Geç" } else { "YouTube Music Moduna Geç" };
+        let sresp = ui.interact(switch_r, ui.scope_id().with("mode-toggle-rail"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label);
+        ui.painter().rect_filled(switch_r, egui::CornerRadius::same(8), theme::glass(if sresp.hovered() { 0.14 } else { 0.08 }));
+        let g = if app.app_mode == super::AppMode::YouTube { icon::MUSIC } else { icon::PLAY };
+        icon_at(ui, switch_r.center(), g, 16.0, accent);
+        if sresp.clicked() {
+            mode_pick = Some(next_m);
+        }
+    } else if a > 0.05 {
+        ui.painter().rect_filled(switch_r, egui::CornerRadius::same(10), theme::glass(0.08 * a));
+        let half_w = (switch_r.width() - 4.0) / 2.0;
+        let r_music = Rect::from_min_size(switch_r.min + vec2(2.0, 2.0), vec2(half_w, switch_h - 4.0));
+        let r_yt = Rect::from_min_size(pos2(r_music.right(), switch_r.top() + 2.0), vec2(half_w, switch_h - 4.0));
+        for (rect_m, target_m, txt) in [(r_music, super::AppMode::Music, "Music"), (r_yt, super::AppMode::YouTube, "YouTube")] {
+            let active = app.app_mode == target_m;
+            let resp = ui.interact(rect_m, ui.scope_id().with(("mode-seg", txt)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if active {
+                ui.painter().rect_filled(rect_m, egui::CornerRadius::same(8), if target_m == super::AppMode::YouTube { theme::with_alpha(theme::RED, a) } else { theme::with_alpha(accent, a) });
+            } else if resp.hovered() {
+                ui.painter().rect_filled(rect_m, egui::CornerRadius::same(8), theme::glass(0.08 * a));
+            }
+            let tc = if active { Color32::WHITE } else { theme::with_alpha(theme::text_dim(), a) };
+            ui.painter().text(rect_m.center(), Align2::CENTER_CENTER, txt, theme::semibold(12.5), tc);
+            if resp.clicked() && !active {
+                mode_pick = Some(target_m);
+            }
+        }
+    }
+    if let Some(m) = mode_pick {
+        app.switch_mode(m);
+        return;
+    }
+    ui.add_space(10.0);
 
     let mut go_to: Option<Page> = None;
     let look = NavLook::of(app);
@@ -688,14 +732,24 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             *go_to = Some(page);
         }
     };
-    nav(ui, icon::HOUSE, crate::tr!("settings-home"), Page::Home, p == Page::Home, &mut go_to);
-    nav(ui, icon::COMPASS, crate::tr!("nav-explore"), Page::Explore, matches!(p, Page::Explore | Page::NewReleases | Page::Mood(_)), &mut go_to);
-    nav(ui, icon::LIBRARY, crate::tr!("nav-library"), Page::Library(LibTab::Playlists), matches!(p, Page::Library(_)), &mut go_to);
-    let jam_label = match app.jam.member_count() {
-        n if app.jam.active() && n > 0 => crate::tr!("jam-listening-count", count = n),
-        _ => crate::tr!("nav-listen-together").to_owned(),
-    };
-    nav(ui, icon::USERS, &jam_label, Page::Jam, p == Page::Jam, &mut go_to);
+    if app.app_mode == super::AppMode::YouTube {
+        use crate::ytweb::YtLibKind;
+        nav(ui, icon::HOUSE, "Ana Sayfa", Page::YtHome, p == Page::YtHome, &mut go_to);
+        nav(ui, icon::USERS, "Abonelikler", Page::YtSubscriptions, p == Page::YtSubscriptions, &mut go_to);
+        nav(ui, icon::HISTORY, "Geçmiş", Page::YtLibrary(YtLibKind::History), p == Page::YtLibrary(YtLibKind::History), &mut go_to);
+        nav(ui, icon::COMPASS, "Daha Sonra İzle", Page::YtLibrary(YtLibKind::WatchLater), p == Page::YtLibrary(YtLibKind::WatchLater), &mut go_to);
+        nav(ui, icon::HEART, "Beğenilenler", Page::YtLibrary(YtLibKind::Liked), p == Page::YtLibrary(YtLibKind::Liked), &mut go_to);
+        nav(ui, icon::LIST_MUSIC, "Listeler", Page::YtLibrary(YtLibKind::Playlists), p == Page::YtLibrary(YtLibKind::Playlists), &mut go_to);
+    } else {
+        nav(ui, icon::HOUSE, crate::tr!("settings-home"), Page::Home, p == Page::Home, &mut go_to);
+        nav(ui, icon::COMPASS, crate::tr!("nav-explore"), Page::Explore, matches!(p, Page::Explore | Page::NewReleases | Page::Mood(_)), &mut go_to);
+        nav(ui, icon::LIBRARY, crate::tr!("nav-library"), Page::Library(LibTab::Playlists), matches!(p, Page::Library(_)), &mut go_to);
+        let jam_label = match app.jam.member_count() {
+            n if app.jam.active() && n > 0 => crate::tr!("jam-listening-count", count = n),
+            _ => crate::tr!("nav-listen-together").to_owned(),
+        };
+        nav(ui, icon::USERS, &jam_label, Page::Jam, p == Page::Jam, &mut go_to);
+    }
 
     ui.add_space(14.0);
     let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
@@ -1311,7 +1365,13 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
         if app.search_focused && ui.input(|i| link::pasted(&i.events).is_some()) {
             app.search_text.clear();
         }
-        let hint = if app.show_podcasts { crate::tr!("nav-search-podcasts") } else { crate::tr!("nav-search-music") };
+        let hint = if app.app_mode == super::AppMode::YouTube {
+            "YouTube'da ara"
+        } else if app.show_podcasts {
+            crate::tr!("nav-search-podcasts")
+        } else {
+            crate::tr!("nav-search-music")
+        };
         let edit = ui.put(
             inner,
             egui::TextEdit::singleline(&mut app.search_text)
@@ -1384,7 +1444,8 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
                 app.actions.push(Action::OpenLink(link, shift));
             } else if !q.is_empty() {
                 app.suggestions = Default::default();
-                app.actions.push(Action::Go(Page::Search(q)));
+                let target_page = if app.app_mode == super::AppMode::YouTube { Page::YtSearch(q) } else { Page::Search(q) };
+                app.actions.push(Action::Go(target_page));
             }
         }
 
@@ -2148,8 +2209,10 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     });
     let right_button_step = 40.0;
     let speed_w = if app.tempo_on { right_button_step } else { 0.0 };
+    let pip_btn_on = app.app_mode == super::AppMode::YouTube || app.shown_video().is_some();
+    let pip_w = if pip_btn_on { right_button_step } else { 0.0 };
     // The right-hand buttons left with `fold` of them folded away (see `song_left_fold`), speed too.
-    let right_buttons = |fold: usize| bar_right_buttons(fold) + speed_w;
+    let right_buttons = |fold: usize| bar_right_buttons(fold) + speed_w + pip_w;
     // How the theme spreads and scales the transport's buttons.
     let spread = [chrome.transport_gap.clamp(0.7, 1.5), bar_scale * chrome.transport_scale.clamp(0.75, 1.5)];
     let shift = chrome.transport_shift + chrome.transport_shift_frac * full.width();
@@ -2278,7 +2341,11 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
             icon_at(ui, art.center(), if np_open { icon::CHEVRON_DOWN } else { icon::CHEVRON_UP }, 22.0, theme::with_alpha(Color32::WHITE, ah));
         }
         if ar.clicked() {
-            app.actions.push(Action::OpenNowPlaying(!np_open));
+            if app.app_mode == super::AppMode::YouTube {
+                app.actions.push(Action::Go(Page::YtWatch(t.id.clone())));
+            } else {
+                app.actions.push(Action::OpenNowPlaying(!np_open));
+            }
         }
         let (tr, title_elided) = widgets::title_at_elided(ui, pos2(x, cy - 19.0), &t.title, t.explicit, theme::weighted(chrome.bar_title_weight, chrome.bar_title_px), theme::text(), w);
         let tresp = ui.interact(tr, ui.scope_id().with("np-title"), Sense::click());
@@ -2286,7 +2353,11 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         let tresp = named(tresp, &widgets::song_name(&t.title, t.explicit)).on_hover_cursor(egui::CursorIcon::PointingHand);
         let tresp = if title_elided { tresp.on_hover_text(&t.title) } else { tresp };
         if tresp.clicked() {
-            app.actions.push(Action::OpenNowPlaying(true));
+            if app.app_mode == super::AppMode::YouTube {
+                app.actions.push(Action::Go(Page::YtWatch(t.id.clone())));
+            } else {
+                app.actions.push(Action::OpenNowPlaying(true));
+            }
         }
         let mut ax = x;
         // A byline too long for its room scrolls while hovered, and still opens the artist.
@@ -2620,6 +2691,11 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         let opened = out.clicked();
         let popup = widgets::menu_popup(&out).align(egui::RectAlign::TOP_END).align_alternatives(&[egui::RectAlign::BOTTOM_END]);
         super::pages::play_on_menu(app, opened, popup, 320.0);
+    }
+    if pip_btn_on {
+        if right_btn(ui, icon::MAXIMIZE_2, "Pop-Out Video (PiP)", app.pip_popup_open).clicked() {
+            app.pip_popup_open = !app.pip_popup_open;
+        }
     }
     if app.tempo_on {
         tempo_button(app, ui, button_rect(rx), size, bar_rest, accent, dot_floor);

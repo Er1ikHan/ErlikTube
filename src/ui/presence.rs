@@ -242,6 +242,7 @@ fn example(app_icon: &'static str) -> Presence {
         end_ms: Some(now + 126_000),
         paused: false,
         jam: None,
+        is_youtube: false,
     }
 }
 
