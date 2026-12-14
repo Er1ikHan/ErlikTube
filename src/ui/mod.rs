@@ -115,6 +115,7 @@ pub enum Page {
     YtSearch(String),
     YtChannel(String),
     YtWatch(String),
+    YtShorts(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Hash, Debug)]
@@ -1813,7 +1814,7 @@ impl App {
                 if let Some(m) = &mut self.media {
                     m.set_enabled(false);
                 }
-                if !matches!(self.page, Page::YtHome | Page::YtSubscriptions | Page::YtLibrary(_) | Page::YtSearch(_) | Page::YtChannel(_) | Page::YtWatch(_)) {
+                if !matches!(self.page, Page::YtHome | Page::YtSubscriptions | Page::YtLibrary(_) | Page::YtSearch(_) | Page::YtChannel(_) | Page::YtWatch(_) | Page::YtShorts(_)) {
                     self.go(Page::YtHome);
                 }
             }
@@ -1826,7 +1827,7 @@ impl App {
                 {
                     self.show_in_media(&t);
                 }
-                if matches!(self.page, Page::YtHome | Page::YtSubscriptions | Page::YtLibrary(_) | Page::YtSearch(_) | Page::YtChannel(_) | Page::YtWatch(_)) {
+                if matches!(self.page, Page::YtHome | Page::YtSubscriptions | Page::YtLibrary(_) | Page::YtSearch(_) | Page::YtChannel(_) | Page::YtWatch(_) | Page::YtShorts(_)) {
                     self.go(Page::Home);
                 }
             }
@@ -2025,9 +2026,17 @@ impl App {
                 self.yt_state.watch_error = None;
                 Some(Req::YtWatch { video_id: vid.clone() })
             }
+            Page::YtShorts(vid) if !vid.is_empty() && (self.yt_state.watch_id != *vid || self.yt_state.watch.is_none()) => {
+                self.yt_state.watch_id = vid.clone();
+                self.yt_state.watch_loading = true;
+                self.yt_state.watch_error = None;
+                Some(Req::YtWatch { video_id: vid.clone() })
+            }
             _ => None,
         };
-        if let Page::YtWatch(vid) = &self.page {
+        if let Page::YtWatch(vid) | Page::YtShorts(vid) = &self.page
+            && !vid.is_empty()
+        {
             let vid = vid.clone();
             youtube::prepare_captions_for(self, &vid);
         }
@@ -2050,7 +2059,7 @@ impl App {
             Page::YtLibrary(k) => self.yt_state.feed_for(*k).is_some(),
             Page::YtSearch(q) => self.yt_state.search_query == *q && self.yt_state.search_results.is_some(),
             Page::YtChannel(id) => self.yt_state.channel.as_ref().is_some_and(|c| c.id == *id && c.tab == self.yt_state.channel_tab),
-            Page::YtWatch(_) => true,
+            Page::YtWatch(_) | Page::YtShorts(_) => true,
             _ => false,
         };
         let coming = self.page_list().is_some_and(|id| self.lists.loading(id));
@@ -2237,7 +2246,7 @@ impl App {
     }
 
     pub(super) fn video_surface_active(&self) -> bool {
-        self.pip_popup_open || (matches!(self.page, Page::YtWatch(_)) && !self.yt_state.audio_only)
+        self.pip_popup_open || (matches!(self.page, Page::YtWatch(_) | Page::YtShorts(_)) && !self.yt_state.audio_only)
     }
 
     pub(super) fn show_bottom_bar(&self) -> bool {
@@ -2246,7 +2255,7 @@ impl App {
         }
         match self.app_mode {
             AppMode::Music => true,
-            AppMode::YouTube => !matches!(self.page, Page::YtWatch(_)) && self.current().is_some(),
+            AppMode::YouTube => !matches!(self.page, Page::YtWatch(_) | Page::YtShorts(_)) && self.current().is_some(),
         }
     }
 

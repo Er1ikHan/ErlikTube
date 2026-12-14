@@ -789,6 +789,14 @@ impl App {
             for (back, repeat) in seeks {
                 self.seek_by_key(ctx, back, repeat);
             }
+            if self.app_mode == super::AppMode::YouTube && matches!(self.page, Page::YtShorts(_)) {
+                let (up, down) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowUp) && i.modifiers.is_none(), i.key_pressed(egui::Key::ArrowDown) && i.modifiers.is_none()));
+                if down {
+                    super::youtube::shorts_step(self, 1);
+                } else if up {
+                    super::youtube::shorts_step(self, -1);
+                }
+            }
         }
         if undo && self.undo.is_some() {
             self.actions.push(Action::Undo);
@@ -821,7 +829,7 @@ impl App {
         if prev {
             self.prev();
         }
-        if lyr && !(self.app_mode == super::AppMode::YouTube && (matches!(self.page, Page::YtWatch(_)) || self.fullscreen)) {
+        if lyr && !(self.app_mode == super::AppMode::YouTube && (matches!(self.page, Page::YtWatch(_) | Page::YtShorts(_)) || self.fullscreen)) {
             self.toggle_lyrics();
         }
         if queue {

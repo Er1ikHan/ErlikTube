@@ -31,6 +31,10 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     }
     ui.set_opacity(0.15 + 0.85 * t);
     let page = app.page.clone();
+    if let Page::YtShorts(id) = &page {
+        super::youtube::shorts_viewer(app, ui, id, now);
+        return;
+    }
     let insets = app.page_insets;
     if page == Page::Home && app.look().app.scrollbar_home_hidden {
         let bar = &mut ui.spacing_mut().scroll;
@@ -71,6 +75,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             Page::YtSearch(q) => super::youtube::search(app, ui, q, now),
             Page::YtChannel(id) => super::youtube::channel(app, ui, id, now),
             Page::YtWatch(id) => super::youtube::watch(app, ui, id, now),
+            Page::YtShorts(_) => {}
         }
         ui.add_space(40.0 + insets[1]);
     });

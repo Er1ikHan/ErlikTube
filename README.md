@@ -1,32 +1,29 @@
 <div align="center">
-  <img src="assets/icon/icon.png" alt="ytm-rs app icon" width="96">
-  <h1>ytm-rs</h1>
-  <p><strong>YouTube Music in a fast, native desktop app.</strong></p>
-  <p>Built in Rust with egui and rodio. No Electron, no browser-based player, and around 130 MB of memory while playing.</p>
+  <img src="assets/icon/icon.png" alt="ErlikTube app icon" width="112">
+  <h1>ErlikTube</h1>
+  <p><strong>Native YouTube (ErlikTube) &amp; YouTube Music (ErlikMusic) desktop client in Rust.</strong></p>
+  <p>Built in Rust with egui, rodio, OpenH264, and local whisper.cpp. No Electron, no browser-based player, ultra-low memory footprint.</p>
 
   <p>
-    <a href="https://github.com/grapedjuice/ytm-rs/releases/latest"><img src="https://img.shields.io/github/v/release/grapedjuice/ytm-rs?style=flat-square&color=ff4e45" alt="Latest release"></a>
-    <a href="https://github.com/grapedjuice/ytm-rs/releases"><img src="https://img.shields.io/github/downloads/grapedjuice/ytm-rs/total?style=flat-square&color=ff4e45" alt="Downloads"></a>
+    <a href="https://github.com/Er1ikHan/ErlikTube/releases/latest"><img src="https://img.shields.io/github/v/release/Er1ikHan/ErlikTube?style=flat-square&color=ff4e45" alt="Latest release"></a>
+    <a href="https://github.com/Er1ikHan/ErlikTube/releases"><img src="https://img.shields.io/github/downloads/Er1ikHan/ErlikTube/total?style=flat-square&color=ff4e45" alt="Downloads"></a>
     <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-333?style=flat-square" alt="Platforms">
-    <a href="LICENSE"><img src="https://img.shields.io/github/license/grapedjuice/ytm-rs?style=flat-square&color=333" alt="License: GPL-3.0"></a>
-    <a href="https://ko-fi.com/grapedjuice"><img src="https://img.shields.io/badge/Ko--fi-support-ff4e45?style=flat-square&logo=kofi&logoColor=white" alt="Support on Ko-fi"></a>
-    <a href="https://discord.gg/wj9ycNgHV6"><img src="https://img.shields.io/badge/Discord-join-5865f2?style=flat-square&logo=discord&logoColor=white" alt="Join the Discord"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/Er1ikHan/ErlikTube?style=flat-square&color=333" alt="License: GPL-3.0"></a>
   </p>
 
   <p>
-    <a href="https://grapedjuice.github.io/ytm-rs/">Website</a> ·
-    <a href="https://github.com/grapedjuice/ytm-rs/releases/latest">Download</a> ·
+    <a href="https://github.com/Er1ikHan/ErlikTube/releases/latest">Download</a> ·
+    <a href="ERLIKLYRICS.md">ErlikTube &amp; ErlikLyrics Guide</a> ·
     <a href="#features">Features</a> ·
-    <a href="#installation">Installation</a> ·
     <a href="#building-from-source">Build from source</a> ·
-    <a href="https://github.com/grapedjuice/ytm-rs/discussions">Discussions</a> ·
-    <a href="https://discord.gg/wj9ycNgHV6">Discord</a>
+    <a href="https://modrinth.com/mod/erliklyrics">ErlikLyrics (Modrinth)</a>
   </p>
 </div>
 
-> **YouTube + YouTube Music Dual Mode & ErlikLyrics Companion (v0.5.1-erlik):**
-> Bu fork, **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** (**GPL-3.0**) temel alınarak **%100 native Rust / egui / OpenH264** tam **YouTube modu** (açılışta **YouTube / YouTube Music** seçimi, anlık kenar çubuğu geçişi ve eski oynatmanın temiz durdurulması, Ana Sayfa, Abonelikler, Kitaplık, tam YouTube Arama, Kanal sayfaları, hover/pause oynatıcı overlay'li orijinal YouTube İzleme ekranı, dinamik YouTube mini alt barı), bağımsız her zaman üstte **Pop-Out PiP** video penceresi, çift modlu **Discord Rich Presence** (`Watching` / `Listening`) ve yalnızca YouTube Music modunda çalışan **ErlikLyrics SMTC izolasyonu** eklenerek hazırlanmıştır.
-> - **ErlikLyrics Mod (Modrinth):** https://modrinth.com/mod/erliklyrics · **GitHub:** https://github.com/Er1ikHan/ErlikLyrics · **Detaylar:** [ERLIKLYRICS.md](ERLIKLYRICS.md) · **İndir:** [Releases](https://github.com/Er1ikHan/ytm-rs/releases)
+> **ErlikTube &amp; ErlikMusic Dual Mode (`v0.6.3-erlik`):**
+> **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** (**GPL-3.0**) temel alınarak **Er1ikHan** tarafından geliştirilen **ErlikTube**; **%100 native Rust / egui / OpenH264** **ErlikTube** (tam YouTube modu, kaydırılabilir dikey **Shorts** oynatıcı, yerel **Whisper AI Türkçe altyazı**, **CC** çeviri/stil menüsü, **Sinema Modu**, bağımsız her zaman üstte **Pop-Out PiP**, temiz **Sıra + Otomatik Oynat** yönetimi, sağ tık menüleri) ve **ErlikMusic** (YouTube Music, karaokeli şarkı sözleri, **ErlikLyrics SMTC izolasyonu**, çift modlu **Discord Rich Presence**) modlarını tek hafif masaüstü uygulamasında birleştirir.
+> - **ErlikTube Releases:** https://github.com/Er1ikHan/ErlikTube/releases · **Detaylar:** [ERLIKLYRICS.md](ERLIKLYRICS.md)
+> - **ErlikLyrics Mod (Modrinth):** https://modrinth.com/mod/erliklyrics · **GitHub:** https://github.com/Er1ikHan/ErlikLyrics
 
 <p align="center">
   <img src="docs/readme/v3/hero.webp" alt="ytm-rs playing the cure by Olivia Rodrigo with synced lyrics in the Apple Music theme, in front of the Home page, with the mini player floating over both" width="100%">

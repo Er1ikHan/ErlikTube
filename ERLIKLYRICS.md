@@ -1,11 +1,12 @@
-# ytm-rs Dual Mode (YouTube + YouTube Music) & ErlikLyrics Companion
+# ErlikTube (ErlikTube + ErlikMusic) & ErlikLyrics Companion
 
-Bu depo, **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** (**GPL-3.0**) native masaüstü istemcisinin **Er1ikHan** tarafından **tam native YouTube modu**, **Pop-Out PiP** video penceresi, çift modlu **Discord Rich Presence** ve **Minecraft 26.2 Fabric** senkronize şarkı sözü modu **[ErlikLyrics](https://github.com/Er1ikHan/ErlikLyrics)** tam uyumluluğu ile genişletilmiş sürümüdür.
+Bu depo, **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** (**GPL-3.0**) native masaüstü istemcisinin **Er1ikHan** tarafından **ErlikTube** adıyla **tam native YouTube modu**, kaydırılabilir dikey **Shorts oynatıcı**, yerel **Whisper AI Türkçe altyazı**, **Pop-Out PiP** video penceresi, çift modlu **Discord Rich Presence** ve **Minecraft 26.2 Fabric** senkronize şarkı sözü modu **[ErlikLyrics](https://github.com/Er1ikHan/ErlikLyrics)** tam uyumluluğu ile genişletilmiş sürümüdür.
 
 > **Önemli Bağlantılar / Official Links**
+> - **ErlikTube Repo (GitHub):** https://github.com/Er1ikHan/ErlikTube
+> - **ErlikTube Releases:** https://github.com/Er1ikHan/ErlikTube/releases
 > - **ErlikLyrics Mod (Modrinth):** https://modrinth.com/mod/erliklyrics
 > - **ErlikLyrics Mod (GitHub):** https://github.com/Er1ikHan/ErlikLyrics
-> - **ytm-rs Dual Mode Repo (GitHub):** https://github.com/Er1ikHan/ytm-rs
 > - **Upstream ytm-rs:** https://github.com/grapedjuice/ytm-rs (GPL-3.0)
 > - **Temel Alınan Minecraft Modu:** LyricsPlus by FRK (MIT)
 
@@ -51,8 +52,8 @@ Discord RPC her iki modda da otomatik uyarlanır:
 
 ## Hızlı Kurulum (Windows)
 
-1. **YouTube + YouTube Music Uygulaması (`ytm-rs`):**
-   - [Releases](https://github.com/Er1ikHan/ytm-rs/releases) sayfasından güncel `ytm-rs-0.5.1-erlik-windows-x64.zip` paketini veya kurulum dosyasını indirip çalıştırın.
+1. **ErlikTube Uygulaması (ErlikTube + ErlikMusic):**
+   - [Releases](https://github.com/Er1ikHan/ErlikTube/releases) sayfasından güncel `ErlikTube-windows-x86_64.exe` dosyasını indirip çalıştırın.
 2. **Minecraft Modu (`ErlikLyrics`):**
    - [Modrinth](https://modrinth.com/mod/erliklyrics) veya [GitHub Releases](https://github.com/Er1ikHan/ErlikLyrics/releases) sayfasından `ErlikLyrics-1.0.0+mc26.2.jar` dosyasını indirip Minecraft 26.2 Fabric (`mods/`) klasörüne ekleyin.
 

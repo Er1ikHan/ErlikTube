@@ -204,7 +204,7 @@ impl BytesLoader for HttpImages {
 }
 
 /// GPU memory the thumbnails may keep before the least recently drawn are dropped.
-const TEXTURE_BUDGET: usize = 64 * 1024 * 1024;
+const TEXTURE_BUDGET: usize = 160 * 1024 * 1024;
 /// A big picture (now playing's cover, a banner: 3.5 MB at 960 px) not drawn for this
 /// long is dropped even under the budget: one per song played would otherwise pile up
 /// until it. It comes back from the disk cache when it's next shown.
@@ -212,6 +212,9 @@ const BIG: usize = 1024 * 1024;
 const BIG_UNUSED: Duration = Duration::from_secs(30);
 /// Small covers also become stale after a few minutes without being drawn.
 const UNUSED: Duration = Duration::from_secs(4 * 60);
+/// Any texture drawn on any viewport within this window stays protected from budget
+/// eviction even when another viewport (such as Pop-Out PiP) runs with a smaller pass_index.
+const ACTIVE_GRACE: Duration = Duration::from_secs(2);
 
 struct Texture {
     handle: TextureHandle,
@@ -330,7 +333,9 @@ impl TextureLoader for Textures {
 
     fn end_pass(&self, pass_index: u64) {
         let mut state = self.state.lock().unwrap();
-        state.pass = pass_index;
+        // Multi-viewport windows (e.g. Pop-Out PiP) pass their own lower pass_index; never rewind.
+        state.pass = state.pass.max(pass_index);
+        let cur_pass = state.pass;
         if pass_index.is_multiple_of(TEXTURE_SWEEP_PASSES) {
             let mut removed = 0usize;
             state.cache.retain(|_, t| {
@@ -344,8 +349,13 @@ impl TextureLoader for Textures {
         if state.total_bytes <= TEXTURE_BUDGET {
             return;
         }
-        // Oldest first; anything drawn in the last couple of frames stays.
-        let mut old: Vec<(u64, TextureKey)> = state.cache.iter().filter(|(_, t)| t.last_used + 2 < pass_index).map(|(k, t)| (t.last_used, k.clone())).collect();
+        // Oldest first; anything drawn in the last couple of frames or within ACTIVE_GRACE stays.
+        let mut old: Vec<(u64, TextureKey)> = state
+            .cache
+            .iter()
+            .filter(|(_, t)| t.last_used + 2 < cur_pass && t.drawn.elapsed() >= ACTIVE_GRACE)
+            .map(|(k, t)| (t.last_used, k.clone()))
+            .collect();
         old.sort_unstable();
         for (_, key) in old {
             if state.total_bytes <= TEXTURE_BUDGET * 3 / 4 {
@@ -417,6 +427,32 @@ mod cache_tests {
         assert!(!textures.state.lock().unwrap().cache.contains_key(&key("stale-small")));
         assert!(textures.state.lock().unwrap().cache.contains_key(&key("recent-small")));
         assert_eq!(TextureLoader::byte_size(&textures), 32 * 32 * 4);
+    }
+
+    #[test]
+    fn secondary_viewport_lower_pass_index_never_evicts_visible_textures() {
+        let ctx = egui::Context::default();
+        let textures = Textures::default();
+        TextureLoader::end_pass(&textures, 5000);
+        // Simulate a secondary viewport (Pop-Out PiP) finishing its pass with a small pass_index.
+        TextureLoader::end_pass(&textures, 12);
+        assert_eq!(textures.state.lock().unwrap().pass, 5000);
+
+        insert(&textures, &ctx, "stale-old", TEXTURE_BUDGET / 2, 100);
+        insert(&textures, &ctx, "fresh-home-a", TEXTURE_BUDGET / 2, 12);
+        insert(&textures, &ctx, "fresh-home-b", TEXTURE_BUDGET / 2, 12);
+        {
+            let mut state = textures.state.lock().unwrap();
+            let now = Instant::now();
+            state.cache.get_mut(&key("fresh-home-a")).unwrap().drawn = now;
+            state.cache.get_mut(&key("fresh-home-b")).unwrap().drawn = now;
+        }
+
+        TextureLoader::end_pass(&textures, 5001);
+        let state = textures.state.lock().unwrap();
+        assert!(!state.cache.contains_key(&key("stale-old")));
+        assert!(state.cache.contains_key(&key("fresh-home-a")));
+        assert!(state.cache.contains_key(&key("fresh-home-b")));
     }
 
     #[test]

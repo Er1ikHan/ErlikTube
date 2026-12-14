@@ -3,8 +3,8 @@ name = "ytm-rs"
 version = "0.4.2"
 edition = "2024"
 license = "GPL-3.0-only"
-repository = "https://github.com/grapedjuice/ytm-rs"
-description = "Native YouTube Music client"
+repository = "https://github.com/Er1ikHan/ErlikTube"
+description = "ErlikTube — Native YouTube (ErlikTube) & YouTube Music (ErlikMusic) desktop client"
 
 [dependencies]
 anyhow = "1.0.104"

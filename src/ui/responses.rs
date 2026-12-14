@@ -48,10 +48,17 @@ impl App {
                 }
                 AudioEvent::Finished { generation } if generation == self.generation => {
                     self.left_at_end();
-                    if self.repeats_one() {
+                    if self.repeats_one() || matches!(self.page, Page::YtShorts(_)) {
                         self.play_current();
                     } else {
-                        self.next();
+                        let advanced = self.advance_and_play();
+                        if !advanced
+                            && self.app_mode == super::AppMode::YouTube
+                            && self.autoplay
+                            && matches!(self.page, Page::YtWatch(_))
+                        {
+                            self.yt_autoplay_next();
+                        }
                         // The last song ran out: radio's next songs carry on when they come.
                         self.ended = self.queue.at_end() && !self.buffering;
                         if self.ended {
@@ -69,8 +76,12 @@ impl App {
                 AudioEvent::Ending { generation } if generation == self.generation && !self.jam.guest() && self.sleep != Some(Sleep::SongEnd) && self.ab_stretch().is_some() => {}
                 AudioEvent::Ending { generation } if generation == self.generation && !self.jam.guest() && self.sleep != Some(Sleep::SongEnd) => {
                     self.handoff = true;
-                    if self.repeats_one() {
+                    if self.repeats_one() || matches!(self.page, Page::YtShorts(_)) {
                         self.play_current();
+                    } else if self.app_mode == super::AppMode::YouTube {
+                        if !self.advance_and_play() && self.autoplay && matches!(self.page, Page::YtWatch(_)) {
+                            self.yt_autoplay_next();
+                        }
                     } else {
                         self.next();
                     }

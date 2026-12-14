@@ -18,10 +18,10 @@ use openh264::formats::YUVSource;
 use crate::audio::AudioStatus;
 use crate::innertube::VideoStream;
 
-/// Frames kept ready: under half a second, about 30 MB at 720p.
-const READY: usize = 12;
+/// Frames kept ready: just under a second at 30fps so transient jitter doesn't stall playback.
+const READY: usize = 24;
 /// Decoded this far behind the clock, a frame isn't worth converting: it would never show.
-const LATE: f64 = 0.05;
+const LATE: f64 = 0.10;
 /// The clock this far before what's waiting to show is a seek back.
 const SEEK_BACK: f64 = 0.5;
 
@@ -103,10 +103,15 @@ impl Colors {
 impl ToRgb {
     #[inline]
     fn rgb(&self, y: i32, u: u8, v: u8) -> egui::Color32 {
-        let l = (y - self.black) * self.y + 32768;
         let (u, v) = (u as i32 - 128, v as i32 - 128);
+        self.rgb_with_chroma(y, self.rv * v, self.gu * u + self.gv * v, self.bu * u)
+    }
+
+    #[inline]
+    fn rgb_with_chroma(&self, y: i32, rv: i32, guv: i32, bu: i32) -> egui::Color32 {
+        let l = (y - self.black) * self.y + 32768;
         let c = |x: i32| (x >> 16).clamp(0, 255) as u8;
-        egui::Color32::from_rgb(c(l + self.rv * v), c(l - self.gu * u - self.gv * v), c(l + self.bu * u))
+        egui::Color32::from_rgb(c(l + rv), c(l - guv), c(l + bu))
     }
 }
 
@@ -587,11 +592,12 @@ fn to_image(yuv: &openh264::decoder::DecodedYUV, colors: Colors) -> egui::ColorI
         let mut x = 0;
         while x + 1 < w {
             let cx = x >> 1;
-            let (u_val, v_val) = (ur[cx], vr[cx]);
-            out0[x] = m.rgb(yr0[x] as i32, u_val, v_val);
-            out0[x + 1] = m.rgb(yr0[x + 1] as i32, u_val, v_val);
-            out1[x] = m.rgb(yr1[x] as i32, u_val, v_val);
-            out1[x + 1] = m.rgb(yr1[x + 1] as i32, u_val, v_val);
+            let (u_val, v_val) = (ur[cx] as i32 - 128, vr[cx] as i32 - 128);
+            let (rv, guv, bu) = (m.rv * v_val, m.gu * u_val + m.gv * v_val, m.bu * u_val);
+            out0[x] = m.rgb_with_chroma(yr0[x] as i32, rv, guv, bu);
+            out0[x + 1] = m.rgb_with_chroma(yr0[x + 1] as i32, rv, guv, bu);
+            out1[x] = m.rgb_with_chroma(yr1[x] as i32, rv, guv, bu);
+            out1[x + 1] = m.rgb_with_chroma(yr1[x + 1] as i32, rv, guv, bu);
             x += 2;
         }
         if x < w {
@@ -640,7 +646,7 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
     let showing_from = |last_out: f64| shared.frames.lock().unwrap().front().map_or(last_out, |f| f.pts);
     'play: while !shared.stop.load(Ordering::Relaxed) {
         let clock = video_clock(status);
-        if let Some(at) = restart.take().or_else(|| seek_target(&fragments, next, clock, showing_from(last_out))) {
+        if let Some(at) = restart.take().or_else(|| seek_target(&fragments, next, clock, showing_from(last_out), last_out)) {
             next = at;
             last_out = fragments[at].start;
             consecutive_late = 0;
@@ -666,7 +672,7 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
                 let data = &bytes[sample.at..sample.at + sample.size];
                 let clock = video_clock(status);
                 // Skipped through: on from the fragment the clock is in.
-                if let Some(at) = seek_target(&fragments, next - 1, clock, showing_from(last_out)) {
+                if let Some(at) = seek_target(&fragments, next - 1, clock, showing_from(last_out), last_out) {
                     restart = Some(at);
                     continue 'play;
                 }
@@ -684,11 +690,11 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
                 let Some(Pts(pts)) = pending.pop() else { continue };
                 last_out = pts;
                 if pts < clock - LATE {
-                    if pts < clock - 0.35 {
+                    if pts < clock - 0.6 {
                         consecutive_late += 1;
-                        if consecutive_late >= 8 {
+                        if consecutive_late >= 15 {
                             let target = fragment_at(&fragments, clock);
-                            if target >= next || next - target <= 1 {
+                            if target >= next {
                                 restart = Some(target);
                                 continue 'play;
                             }
@@ -704,7 +710,7 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
                         break 'play;
                     }
                     let now = video_clock(status);
-                    if let Some(at) = seek_target(&fragments, next - 1, now, showing_from(pts).min(pts)) {
+                    if let Some(at) = seek_target(&fragments, next - 1, now, showing_from(pts).min(pts), pts.max(last_out)) {
                         restart = Some(at);
                         continue 'play;
                     }
@@ -727,11 +733,17 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
 }
 
 /// Where to start decoding over when the clock has jumped: back before what's waiting to
-/// show, or on past the fragment being decoded, `current` (decoding the rest of it would
-/// only make pictures too late to show, and each fragment starts with one of its own).
-fn seek_target(fragments: &[Fragment], current: usize, clock: f64, showing_from: f64) -> Option<usize> {
+/// show, or ahead on a true seek / severe decode stall, without restarting at normal
+/// fragment boundaries when decoded frames are current or ahead.
+fn seek_target(fragments: &[Fragment], current: usize, clock: f64, showing_from: f64, decoded_to: f64) -> Option<usize> {
     let at = fragment_at(fragments, clock);
-    (clock < showing_from - SEEK_BACK || (at > current && current < fragments.len())).then_some(at)
+    if clock < showing_from - SEEK_BACK {
+        return Some(at);
+    }
+    if current < fragments.len() && (at > current + 1 || (at > current && clock > decoded_to + 1.5)) {
+        return Some(at);
+    }
+    None
 }
 
 /// Whether nothing is decoded from this sample's picture (`nal_ref_idc` 0 on all of its
@@ -1237,17 +1249,19 @@ mod tests {
     #[test]
     fn any_jump_outside_whats_decoded_starts_over_where_the_clock_is() {
         let fragments: Vec<Fragment> = (0..5).map(|i| Fragment { offset: i * 100, size: 100, start: i as f64 * 6.0 }).collect();
-        // Playing along in fragment 1, frames ready from 7 s.
-        assert_eq!(seek_target(&fragments, 1, 7.0, 7.0), None);
-        // A skip of a few seconds on, into the next fragment: from there, not decoding
-        // the rest of this one first.
-        assert_eq!(seek_target(&fragments, 1, 12.5, 7.0), Some(2));
+        // Playing along in fragment 1, frames ready from 7 s, decoded up to 7.2 s.
+        assert_eq!(seek_target(&fragments, 1, 7.0, 7.0, 7.2), None);
+        // Crossing fragment 1 -> 2 naturally while decoded frames cover the clock must NOT restart.
+        assert_eq!(seek_target(&fragments, 1, 12.1, 7.0, 12.4), None);
+        // Falling severely behind (> 1.5s) past a fragment boundary or seeking across a fragment jumps ahead.
+        assert_eq!(seek_target(&fragments, 1, 12.5, 7.0, 10.5), Some(2));
+        assert_eq!(seek_target(&fragments, 1, 18.5, 7.0, 18.5), Some(3));
         // A few seconds back, inside what was decoded: over from that fragment.
-        assert_eq!(seek_target(&fragments, 1, 4.0, 7.0), Some(0));
+        assert_eq!(seek_target(&fragments, 1, 4.0, 7.0, 7.2), Some(0));
         // Just behind what's ready is no seek.
-        assert_eq!(seek_target(&fragments, 1, 6.8, 7.0), None);
+        assert_eq!(seek_target(&fragments, 1, 6.8, 7.0, 7.2), None);
         // Past the last fragment, there's nothing further to go to.
-        assert_eq!(seek_target(&fragments, 5, 29.0, 28.0), None);
+        assert_eq!(seek_target(&fragments, 5, 29.0, 28.0, 29.0), None);
     }
 
     #[test]

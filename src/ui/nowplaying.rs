@@ -2111,8 +2111,9 @@ pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::mod
         return None;
     }
     if let Some(frame) = player.take_due() {
-        // The background following the picture, a few times a second.
-        if app.look().background.video_backdrop && ctx.input(|i| i.time) - app.video_art_at > 0.25 {
+        let is_music = app.app_mode == super::AppMode::Music;
+        // The background following the picture, a few times a second (Music mode only).
+        if is_music && app.look().background.video_backdrop && ctx.input(|i| i.time) - app.video_art_at > 0.25 {
             app.video_art_at = ctx.input(|i| i.time);
             if let (Some(bg), Some(mut art)) = (&app.bg, crate::art::from_frame(&frame.image)) {
                 let v = crate::preset::active().background.video;
@@ -2124,7 +2125,7 @@ pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::mod
                 bg.set_live(art);
             }
         }
-        if app.ambient_light {
+        if is_music && app.ambient_light {
             let colors = crate::video::glow_colors(&frame.image);
             match &mut app.glow {
                 Some(glow) => glow.target = colors,
@@ -2139,7 +2140,7 @@ pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::mod
         // Where its own black bars are, for filling the screen: a few times a second, the
         // picture widening as brighter frames show more of it.
         let now = ctx.input(|i| i.time);
-        if app.video_fill && app.video_full && now - app.video_content_at > 0.5 {
+        if is_music && app.video_fill && app.video_full && now - app.video_content_at > 0.5 {
             app.video_content_at = now;
             if let Some(seen) = crate::video::content_uv(&frame.image) {
                 app.video_content = Some(app.video_content.map_or(seen, |c| c.union(seen)));

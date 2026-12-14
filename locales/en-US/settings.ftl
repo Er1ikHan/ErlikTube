@@ -365,7 +365,7 @@ settings-preview = Preview
 settings-preview-desc = How it looks on the taskbar and in the tray.
 settings-app-icon-named = App icon: { $name }
 # The app icons' names. "YT Music" and "Fluent" stay as they are.
-settings-app-icon-classic = Classic
+settings-app-icon-classic = ErlikTube
 settings-app-icon-smile-ring = Smile ring
 settings-app-icon-rust-gear = Rust gear
 settings-app-icon-waveform = Waveform

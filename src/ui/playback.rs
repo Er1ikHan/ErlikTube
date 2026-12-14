@@ -882,24 +882,13 @@ impl App {
     }
 
     /// Keep the queue topped up so autoplay never stalls at the end; a playlist still
-    /// coming in goes first. YouTube mode tops up from related videos instead of YTM Radio.
+    /// coming in goes first. YouTube mode keeps only the user's explicit queue and picks
+    /// the next recommended video only when the queue finishes (`yt_autoplay_next`).
     pub(super) fn top_up(&mut self) {
         if !self.autoplay || self.jam.guest() || self.queue.fill.is_some() || !self.queue.at_end() || self.queue.repeat == Repeat::All {
             return;
         }
         if self.app_mode == super::AppMode::YouTube {
-            if let Some(wd) = &self.yt_state.watch {
-                let mut added = 0;
-                for v in &wd.related {
-                    if !self.queue.entries.iter().any(|e| e.track.id == v.id) {
-                        self.queue.enqueue(super::queue::Entry::from(v.into_track()));
-                        added += 1;
-                        if added >= 5 {
-                            break;
-                        }
-                    }
-                }
-            }
             return;
         }
         if self.radio_pending.is_none()
@@ -908,6 +897,28 @@ impl App {
             self.ask_radio(t, None);
             self.radio_top_up = Some(self.radio_asks);
         }
+    }
+
+    /// Play a single recommended YouTube video after the user's explicit queue finishes,
+    /// without pre-filling unselected videos into the Queue list.
+    pub(super) fn yt_autoplay_next(&mut self) -> bool {
+        if self.app_mode != super::AppMode::YouTube || self.jam.guest() {
+            return false;
+        }
+        let cur_id = self.current_id().map(str::to_owned);
+        let next_vid = self.yt_state.watch.as_ref().and_then(|wd| {
+            wd.related
+                .iter()
+                .find(|v| !self.queue.entries.iter().any(|e| e.track.id == v.id))
+                .or_else(|| wd.related.iter().find(|v| cur_id.as_deref() != Some(v.id.as_str())))
+                .cloned()
+        });
+        let Some(v) = next_vid else { return false };
+        if self.queue.enqueue(super::queue::Entry::from(v.into_track())) {
+            self.play_current();
+            return true;
+        }
+        self.advance_and_play()
     }
 
     pub(crate) fn set_eq(&self) {
@@ -1285,17 +1296,28 @@ impl App {
         self.queue.advance_past(&self.hidden_tracks)
     }
 
-    pub(super) fn next(&mut self) {
-        if self.jam.guest() {
-            return jam::request(self, crate::jam::Cmd::Skip);
-        }
+    /// Advance within the current queue and start playing it; returns false if at the end.
+    pub(super) fn advance_and_play(&mut self) -> bool {
         if !self.advance_skipping_hidden() {
-            return;
+            return false;
         }
         let ending = self.handoff;
         self.handoff = ending || self.crossfade_skips;
         self.play_current();
         self.handoff = ending;
+        true
+    }
+
+    pub(super) fn next(&mut self) {
+        if self.jam.guest() {
+            return jam::request(self, crate::jam::Cmd::Skip);
+        }
+        if !self.advance_and_play()
+            && self.app_mode == super::AppMode::YouTube
+            && matches!(self.page, super::Page::YtWatch(_))
+        {
+            self.yt_autoplay_next();
+        }
     }
 
     pub(super) fn skip_disliked(&mut self) {

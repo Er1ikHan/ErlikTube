@@ -586,6 +586,7 @@ fn non_empty_text(v: &Value) -> Option<String> {
 fn thumbs_of(v: &Value) -> Vec<Thumb> {
     v["thumbnails"]
         .as_array()
+        .or_else(|| v["sources"].as_array())
         .map(|arr| {
             arr.iter()
                 .filter_map(|t| {
@@ -821,7 +822,16 @@ fn video_from_shorts_lockup(s: &Value) -> Option<YtVideo> {
         .or_else(|| non_empty_text(&s["accessibilityText"]))
         .unwrap_or_else(|| id.to_owned());
     let views = non_empty_text(&s["overlayMetadata"]["secondaryText"]);
-    let thumbs = thumbs_of(&s["thumbnailViewModel"]["thumbnailViewModel"]["image"]);
+    let thumbs = [
+        &s["thumbnail"],
+        &s["thumbnailViewModel"]["thumbnailViewModel"]["image"],
+        &s["onTap"]["innertubeCommand"]["reelWatchEndpoint"]["thumbnail"],
+        &s["overlayMetadata"]["thumbnail"],
+    ]
+    .into_iter()
+    .map(thumbs_of)
+    .find(|t| !t.is_empty())
+    .unwrap_or_default();
     Some(YtVideo {
         id: id.to_owned(),
         title,
@@ -1680,5 +1690,32 @@ mod tests {
         assert_eq!(feed.chips[0].label, "Tümü");
         assert!(feed.chips[0].selected);
         assert_eq!(feed.chips[1].params.as_deref(), Some("EG_OYUN"));
+    }
+
+    #[test]
+    fn shorts_lockup_extracts_thumbnail_from_sources_and_reel_endpoint() {
+        let with_sources = json!({
+            "entityId": "shorts-shelf-item-abcdefghijk",
+            "thumbnail": { "sources": [{ "url": "https://i.ytimg.com/vi/abcdefghijk/frame0.jpg", "width": 405, "height": 720 }] },
+            "overlayMetadata": { "primaryText": { "content": "One" } }
+        });
+        let v1 = video_from_shorts_lockup(&with_sources).expect("lockup with thumbnail.sources");
+        assert_eq!(v1.thumbs.len(), 1);
+        assert_eq!(v1.thumbs[0].url, "https://i.ytimg.com/vi/abcdefghijk/frame0.jpg");
+
+        let with_reel = json!({
+            "onTap": {
+                "innertubeCommand": {
+                    "reelWatchEndpoint": {
+                        "videoId": "lmnopqrstuv",
+                        "thumbnail": { "thumbnails": [{ "url": "//i.ytimg.com/vi/lmnopqrstuv/hq2.jpg", "width": 480, "height": 360 }] }
+                    }
+                }
+            },
+            "overlayMetadata": { "primaryText": { "content": "Two" } }
+        });
+        let v2 = video_from_shorts_lockup(&with_reel).expect("lockup with reelWatchEndpoint thumbnail");
+        assert_eq!(v2.thumbs.len(), 1);
+        assert_eq!(v2.thumbs[0].url, "https://i.ytimg.com/vi/lmnopqrstuv/hq2.jpg");
     }
 }

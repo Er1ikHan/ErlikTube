@@ -543,6 +543,7 @@ fn logo_in_bar(tb: &crate::preset::TopBarLook, rail: bool, row_w: f32) -> bool {
 }
 
 /// The theme's name for the app, its last word perhaps in a second colour.
+#[allow(dead_code)]
 fn logo_name(ui: &mut Ui, logo: &crate::preset::TopBarLook, accent: Color32) -> Rect {
     let c = if logo.logo_color.is_empty() { theme::text() } else { crate::preset::paint(&logo.logo_color, accent) };
     ui.spacing_mut().item_spacing.x = 0.0;
@@ -556,6 +557,27 @@ fn logo_name(ui: &mut Ui, logo: &crate::preset::TopBarLook, accent: Color32) -> 
         }
         None => ui.label(egui::RichText::new(&logo.logo_text).font(theme::bold(17.0)).color(c)).rect,
     }
+}
+
+/// Paint the bundled ErlikTube brand logo inside `rect`, cached once on the egui context.
+pub(super) fn paint_brand_logo(ui: &Ui, rect: Rect, radius: u8) {
+    let ctx = ui.ctx();
+    let id = egui::Id::unique("erliktube-brand-logo-tex");
+    let tex = ctx
+        .data(|d| d.get_temp::<egui::TextureHandle>(id))
+        .unwrap_or_else(|| {
+            let rgba = crate::appicon::get(crate::appicon::CLASSIC)
+                .rgba(128)
+                .unwrap_or_else(|| image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 48, 72, 255])));
+            let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+            let img = egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw());
+            let handle = ctx.load_texture("erliktube-brand-logo", img, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(id, handle.clone()));
+            handle
+        });
+    egui::Image::from_texture((tex.id(), rect.size()))
+        .corner_radius(egui::CornerRadius::same(radius))
+        .paint_at(ui, rect);
 }
 
 /// One layout for both states, so collapsing animates: the panel narrows while icons
@@ -597,21 +619,16 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             ui.multiply_opacity(a);
         }
         let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-        ui.painter().circle_filled(r.center(), 16.0, theme::RED);
-        ui.painter().circle_stroke(r.center(), 9.5, egui::Stroke::new(1.6, Color32::WHITE));
-        widgets::play_triangle(ui, r.center() + vec2(0.5, 0.0), 4.6, Color32::WHITE);
+        paint_brand_logo(ui, r, 7);
         if cfg!(target_os = "macos") {
             ui.multiply_opacity(a);
         }
         ui.add_space(8.0);
-        let logo = app.look().app.top_bar.clone();
         let yt_mode = app.app_mode == super::AppMode::YouTube;
         let text_r = if yt_mode {
-            ui.label(egui::RichText::new("YouTube").font(theme::bold(22.0)).color(theme::text())).rect
-        } else if logo.logo_text.is_empty() {
-            ui.label(egui::RichText::new("Music").font(theme::bold(22.0)).color(theme::text())).rect
+            ui.label(egui::RichText::new("ErlikTube").font(theme::bold(20.0)).color(theme::text())).rect
         } else {
-            logo_name(ui, &logo, app.accent_color())
+            ui.label(egui::RichText::new("ErlikMusic").font(theme::bold(20.0)).color(theme::text())).rect
         };
         let clickable = !collapsed || cfg!(target_os = "macos");
         let target = if collapsed { r } else { r.union(text_r) };
@@ -632,7 +649,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     let mut mode_pick: Option<super::AppMode> = None;
     if collapsed && !item.rail_labels {
         let next_m = if app.app_mode == super::AppMode::YouTube { super::AppMode::Music } else { super::AppMode::YouTube };
-        let label = if next_m == super::AppMode::YouTube { "YouTube Moduna Geç" } else { "YouTube Music Moduna Geç" };
+        let label = if next_m == super::AppMode::YouTube { "ErlikTube Moduna Geç" } else { "ErlikMusic Moduna Geç" };
         let sresp = ui.interact(switch_r, ui.scope_id().with("mode-toggle-rail"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label);
         ui.painter().rect_filled(switch_r, egui::CornerRadius::same(8), theme::glass(if sresp.hovered() { 0.14 } else { 0.08 }));
         let g = if app.app_mode == super::AppMode::YouTube { icon::MUSIC } else { icon::PLAY };
@@ -645,7 +662,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         let half_w = (switch_r.width() - 4.0) / 2.0;
         let r_music = Rect::from_min_size(switch_r.min + vec2(2.0, 2.0), vec2(half_w, switch_h - 4.0));
         let r_yt = Rect::from_min_size(pos2(r_music.right(), switch_r.top() + 2.0), vec2(half_w, switch_h - 4.0));
-        for (rect_m, target_m, txt) in [(r_music, super::AppMode::Music, "Music"), (r_yt, super::AppMode::YouTube, "YouTube")] {
+        for (rect_m, target_m, txt) in [(r_music, super::AppMode::Music, "ErlikMusic"), (r_yt, super::AppMode::YouTube, "ErlikTube")] {
             let active = app.app_mode == target_m;
             let resp = ui.interact(rect_m, ui.scope_id().with(("mode-seg", txt)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             if active {
@@ -654,7 +671,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 ui.painter().rect_filled(rect_m, egui::CornerRadius::same(8), theme::glass(0.08 * a));
             }
             let tc = if active { Color32::WHITE } else { theme::with_alpha(theme::text_dim(), a) };
-            ui.painter().text(rect_m.center(), Align2::CENTER_CENTER, txt, theme::semibold(12.5), tc);
+            ui.painter().text(rect_m.center(), Align2::CENTER_CENTER, txt, theme::semibold(11.5), tc);
             if resp.clicked() && !active {
                 mode_pick = Some(target_m);
             }
@@ -735,6 +752,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     if app.app_mode == super::AppMode::YouTube {
         use crate::ytweb::YtLibKind;
         nav(ui, icon::HOUSE, "Ana Sayfa", Page::YtHome, p == Page::YtHome, &mut go_to);
+        nav(ui, icon::PLAY, "Shorts", Page::YtShorts(String::new()), matches!(p, Page::YtShorts(_)), &mut go_to);
         nav(ui, icon::USERS, "Abonelikler", Page::YtSubscriptions, p == Page::YtSubscriptions, &mut go_to);
         nav(ui, icon::HISTORY, "Geçmiş", Page::YtLibrary(YtLibKind::History), p == Page::YtLibrary(YtLibKind::History), &mut go_to);
         nav(ui, icon::COMPASS, "Daha Sonra İzle", Page::YtLibrary(YtLibKind::WatchLater), p == Page::YtLibrary(YtLibKind::WatchLater), &mut go_to);
@@ -1241,11 +1259,18 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
         let show_logo = logo_in_bar(tb, is_rail(app), ui.available_width());
         let brand = |app: &mut App, ui: &mut Ui| {
             ui.add_space(6.0);
-            let accent = app.accent_color();
-            let text_r = ui.allocate_ui_with_layout(vec2(136.0, app.look().app.search_look.height.max(30.0)), egui::Layout::left_to_right(egui::Align::Center), |ui| logo_name(ui, tb, accent)).inner;
+            let yt_mode = app.app_mode == super::AppMode::YouTube;
+            let text_r = ui.allocate_ui_with_layout(vec2(150.0, app.look().app.search_look.height.max(30.0)), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let (lr, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                paint_brand_logo(ui, lr, 6);
+                ui.add_space(6.0);
+                let label = if yt_mode { "ErlikTube" } else { "ErlikMusic" };
+                let tr = ui.label(egui::RichText::new(label).font(theme::bold(17.0)).color(theme::text())).rect;
+                lr.union(tr)
+            }).inner;
             let resp = named(ui.interact(text_r, ui.scope_id().with("bar-logo-home"), Sense::click()), crate::tr!("settings-home")).on_hover_cursor(egui::CursorIcon::PointingHand);
             if resp.clicked() {
-                app.actions.push(Action::Go(Page::Home));
+                app.actions.push(Action::Go(if yt_mode { Page::YtHome } else { Page::Home }));
             }
             ui.add_space(10.0);
         };
