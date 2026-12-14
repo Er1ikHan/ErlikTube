@@ -620,7 +620,11 @@ fn run_command(app: &mut App, ctx: &egui::Context, cmd: Command) {
         Command::Open(target) => app.actions.push(Action::Open(target)),
         Command::Search(q) => app.actions.push(match crate::link::parse(&q) {
             Some(link) => Action::OpenLink(link, false),
-            None => Action::Go(Page::Search(q)),
+            None => Action::Go(if app.app_mode == super::AppMode::YouTube {
+                Page::YtSearch(q)
+            } else {
+                Page::Search(q)
+            }),
         }),
         Command::Act(a) => match a {
             Act::TogglePlay => app.actions.push(Action::TogglePlay),

@@ -194,8 +194,14 @@ impl App {
                         self.backend.request(Req::Link { link, to: LinkUse::Preview });
                     }
                 }
-                // An empty box signed in shows the account's recent searches.
-                None if !q.is_empty() || self.logged_in => self.backend.request(Req::Suggest { query: q, round: self.suggest_round }),
+                // An empty box signed in shows the account's recent searches in Music mode.
+                None if !q.is_empty() || (self.logged_in && self.app_mode != super::AppMode::YouTube) => {
+                    self.backend.request(Req::Suggest {
+                        query: q,
+                        round: self.suggest_round,
+                        youtube: self.app_mode == super::AppMode::YouTube,
+                    });
+                }
                 None => {}
             }
         }
@@ -367,8 +373,8 @@ impl App {
                     self.request_home(None);
                 }
             }
-            Resp::Suggest { query, round, terms, mut hits } => {
-                if round == self.suggest_round && self.search_text.trim() == query {
+            Resp::Suggest { query, round, youtube, terms, mut hits } => {
+                if youtube == (self.app_mode == super::AppMode::YouTube) && round == self.suggest_round && self.search_text.trim() == query {
                     // Explicit songs stay out while those are hidden. (Episodes come only
                     // with podcasts shown: see `ytm::suggestions`.)
                     hits.retain(|c| !matches!(&c.target, Target::Song(t) if self.hide_explicit && t.explicit));

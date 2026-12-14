@@ -420,6 +420,58 @@ pub async fn search(api: &Api, query: &str, filter: YtSearchFilter, continuation
     Ok(parse_search(&v))
 }
 
+pub(crate) fn parse_suggestions(v: &Value) -> Vec<crate::ytm::Suggestion> {
+    let Some(items) = v.get(1).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        let Some(raw) = item.as_str() else { continue };
+        let text = raw.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if seen.insert(text.to_lowercase()) {
+            out.push(crate::ytm::Suggestion {
+                text: text.to_owned(),
+                forget: None,
+            });
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub async fn suggestions(api: &Api, query: &str) -> anyhow::Result<Vec<crate::ytm::Suggestion>> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let loc = api.locale();
+    let url = url::Url::parse_with_params(
+        "https://suggestqueries.google.com/complete/search",
+        &[
+            ("client", "firefox"),
+            ("ds", "yt"),
+            ("hl", loc.hl),
+            ("gl", loc.gl),
+            ("q", q),
+        ],
+    )?;
+    let resp = crate::proxy::http()
+        .get(url)
+        .header("User-Agent", webmusic::UA)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await?;
+    anyhow::ensure!(resp.status().is_success(), "youtube suggest {}", resp.status());
+    let v: Value = resp.json().await?;
+    Ok(parse_suggestions(&v))
+}
+
 pub async fn channel(api: &Api, channel_id: &str, tab: YtChannelTab, continuation: Option<&str>) -> anyhow::Result<YtChannelPage> {
     let body = match continuation {
         Some(c) => json!({ "continuation": c }),
@@ -1119,8 +1171,27 @@ fn collect_playlists(v: &Value, out: &mut Vec<YtPlaylistItem>, seen: &mut HashSe
 fn walk_search(v: &Value, out: &mut YtSearchPage, seen_v: &mut HashSet<String>, seen_c: &mut HashSet<String>, seen_p: &mut HashSet<String>) {
     match v {
         Value::Object(map) => {
+            if let Some(r) = map.get("reelItemRenderer") {
+                if let Some(mut vid) = video_from_renderer(r) {
+                    if vid.duration.is_none() {
+                        vid.duration = Some("Shorts".to_owned());
+                    }
+                    if seen_v.insert(vid.id.clone()) {
+                        out.videos.push(vid);
+                    }
+                }
+                return;
+            }
             if let Some(r) = map.get("videoRenderer") {
                 if let Some(vid) = video_from_renderer(r) {
+                    if seen_v.insert(vid.id.clone()) {
+                        out.videos.push(vid);
+                    }
+                }
+                return;
+            }
+            if let Some(s) = map.get("shortsLockupViewModel") {
+                if let Some(vid) = video_from_shorts_lockup(s) {
                     if seen_v.insert(vid.id.clone()) {
                         out.videos.push(vid);
                     }
@@ -1980,5 +2051,74 @@ mod tests {
         assert_eq!(out[0].thumb.as_deref(), Some("https://yt3.ggpht.com/a.jpg"));
         assert_eq!(out[1].id, "UCbbbbbbbbbbbbbbbbbbbbbb");
         assert_eq!(out[1].name, "Kanal B");
+    }
+
+    #[test]
+    fn parse_suggestions_extracts_unique_youtube_terms() {
+        let sample = json!([
+            "minecraft",
+            [
+                "minecraft parodileri",
+                "minecraft ev yapımı",
+                "Minecraft Parodileri",
+                "",
+                "   ",
+                "minecraft mod"
+            ],
+            []
+        ]);
+        let res = parse_suggestions(&sample);
+        assert_eq!(res.len(), 3);
+        assert_eq!(res[0].text, "minecraft parodileri");
+        assert_eq!(res[0].forget, None);
+        assert_eq!(res[1].text, "minecraft ev yapımı");
+        assert_eq!(res[2].text, "minecraft mod");
+    }
+
+    #[test]
+    fn parse_search_extracts_videos_channels_playlists_and_shorts() {
+        let sample = json!({
+            "contents": {
+                "twoColumnSearchResultsRenderer": {
+                    "primaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [
+                                {
+                                    "itemSectionRenderer": {
+                                        "contents": [
+                                            {
+                                                "channelRenderer": {
+                                                    "channelId": "UCxxxxxxxxxxxxxxxxxxxxxx",
+                                                    "title": { "simpleText": "Test Channel" }
+                                                }
+                                            },
+                                            {
+                                                "videoRenderer": {
+                                                    "videoId": "vid11111111",
+                                                    "title": { "runs": [{ "text": "Normal YouTube Video" }] },
+                                                    "lengthText": { "simpleText": "12:34" }
+                                                }
+                                            },
+                                            {
+                                                "shortsLockupViewModel": {
+                                                    "entityId": "shorts-shelf-item-srt22222222",
+                                                    "overlayMetadata": { "primaryText": { "content": "Short Result" } }
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let page = parse_search(&sample);
+        assert_eq!(page.channels.len(), 1);
+        assert_eq!(page.channels[0].name, "Test Channel");
+        assert_eq!(page.videos.len(), 2);
+        assert_eq!(page.videos[0].id, "vid11111111");
+        assert_eq!(page.videos[1].id, "srt22222222");
     }
 }

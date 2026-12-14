@@ -1826,6 +1826,10 @@ impl App {
         self.app_mode = mode;
         self.np_open = false;
         self.settings_open = false;
+        self.suggestions = Default::default();
+        self.suggest_sel = None;
+        self.suggest_due = None;
+        self.suggest_round += 1;
         match mode {
             AppMode::YouTube => {
                 if let Some(m) = &mut self.media {
@@ -1855,6 +1859,7 @@ impl App {
         // An episode's show stands where a song's artist does; it opens as the playlist it is.
         let page = match page {
             Page::Artist(id) if crate::ytm::list_id(&id) != id => Page::Playlist(id),
+            Page::Search(q) if self.app_mode == AppMode::YouTube => Page::YtSearch(q),
             p => p,
         };
         self.np_open = false;
@@ -1920,6 +1925,9 @@ impl App {
                 scope if self.scoped.iter().any(|r| &r.query == q && r.scope == scope) => self.backend.request(Req::SearchIn { query: q.clone(), scope }),
                 _ => {}
             }
+        }
+        if matches!(self.page, Page::YtSearch(_)) {
+            self.yt_state.search_results = None;
         }
         let changed = self.page_changed;
         self.page_loaded();

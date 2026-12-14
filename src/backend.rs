@@ -47,7 +47,7 @@ pub enum Req {
     /// The next page of a filtered search, by the token of the section it belongs to.
     SearchMore { query: String, scope: ytm::Scope, section: SearchSection, token: String },
     /// Suggestions for a query; `round` comes back with them, so stale ones can be dropped.
-    Suggest { query: String, round: u64 },
+    Suggest { query: String, round: u64, youtube: bool },
     /// What a pasted link (a `Link::Song` or `Link::Resolve`) stands for.
     Link { link: Link, to: LinkUse },
     /// Remove a past search (its token) from the account's history.
@@ -621,7 +621,7 @@ pub enum Resp {
     Canvas { video_id: String, clip: Option<String> },
     /// `Req::SongAlbum`'s answer, when the song has an album.
     SongAlbum { video_id: String, album: crate::model::Link },
-    Suggest { query: String, round: u64, terms: Vec<ytm::Suggestion>, hits: Vec<Card> },
+    Suggest { query: String, round: u64, youtube: bool, terms: Vec<ytm::Suggestion>, hits: Vec<Card> },
     /// An album or playlist; `more`: the rest of its songs follow in `CollectionMore`.
     Collection { load: u64, c: Collection, more: bool },
     /// The next page of a playlist sent as `Collection` with the same `load`.
@@ -1761,9 +1761,14 @@ impl Backend {
                     let page = ytm::search_more(api, &token, me).await?;
                     Resp::SearchMore { query, scope, section, token, tracks: page.tracks, continuation: page.continuation }
                 }
-                Req::Suggest { query, round } => {
-                    let (terms, hits) = ytm::suggestions(api, &query, me).await?;
-                    Resp::Suggest { query, round, terms: terms.into_iter().take(8).collect(), hits }
+                Req::Suggest { query, round, youtube } => {
+                    if youtube {
+                        let terms = crate::ytweb::suggestions(api, &query).await.unwrap_or_default();
+                        Resp::Suggest { query, round, youtube: true, terms, hits: Vec::new() }
+                    } else {
+                        let (terms, hits) = ytm::suggestions(api, &query, me).await?;
+                        Resp::Suggest { query, round, youtube: false, terms: terms.into_iter().take(8).collect(), hits }
+                    }
                 }
                 Req::ForgetSearch(token) => {
                     ytm::forget_search(api, &token).await?;

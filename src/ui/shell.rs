@@ -1411,7 +1411,7 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
             edit.request_focus();
         }
         app.search_focused = edit.has_focus();
-        if edit.gained_focus() && app.search_text.trim().is_empty() && app.logged_in {
+        if edit.gained_focus() && app.search_text.trim().is_empty() && app.logged_in && app.app_mode != super::AppMode::YouTube {
             app.suggest_due = Some(ui.input(|i| i.time));
         }
         // Recognize song, at the box's end: in the accent while it listens, and a click stops it.
@@ -1440,7 +1440,9 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
                 app.search_text.clear();
                 app.suggestions = Default::default();
                 app.suggest_sel = None;
-                app.suggest_due = Some(ui.input(|i| i.time));
+                if app.app_mode != super::AppMode::YouTube {
+                    app.suggest_due = Some(ui.input(|i| i.time));
+                }
                 edit.request_focus();
             }
         }
@@ -1646,7 +1648,12 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
                             if pick(&resp) {
                                 app.suggestions = Default::default();
                                 app.search_focused = false;
-                                app.actions.push(Action::Go(Page::Search(term)));
+                                let target_page = if app.app_mode == super::AppMode::YouTube {
+                                    Page::YtSearch(term)
+                                } else {
+                                    Page::Search(term)
+                                };
+                                app.actions.push(Action::Go(target_page));
                                 picked = true;
                                 break;
                             }
