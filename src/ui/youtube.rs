@@ -2325,11 +2325,6 @@ fn join_meta(v: &YtVideo) -> String {
     [v.views.as_deref(), v.published.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" • ")
 }
 
-fn header_bar(ui: &mut Ui, title: &str) {
-    ui.label(RichText::new(title).font(theme::bold(24.0)).color(theme::text()));
-    ui.add_space(8.0);
-}
-
 fn sign_in_prompt(app: &mut App, ui: &mut Ui, msg: &str) {
     widgets::note(ui, msg, theme::regular(14.0), theme::text_dim());
     ui.add_space(10.0);

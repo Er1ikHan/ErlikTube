@@ -28,6 +28,7 @@ const MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/ma
 const MODEL_FILE: &str = "ggml-base.bin";
 const CHUNK_SECS: usize = 45;
 const TARGET_RATE: u32 = 16_000;
+const RANGE_CHUNK_BYTES: u64 = 1_048_576; // 1 MiB ranged reads for googlevideo.com
 
 #[cfg(windows)]
 const CLI_EXE: &str = "whisper-cli.exe";
@@ -96,22 +97,111 @@ async fn download_bytes_cancellable(
     http: &reqwest::Client,
     url: &str,
     ua: &str,
-    timeout_secs: u64,
     cancel: &AtomicBool,
 ) -> anyhow::Result<Vec<u8>> {
-    let mut resp = http
-        .get(url)
-        .header("User-Agent", ua)
-        .timeout(Duration::from_secs(timeout_secs))
-        .send()
-        .await?
-        .error_for_status()?;
+    let mut resp = tokio::time::timeout(
+        Duration::from_secs(30),
+        http.get(url).header("User-Agent", ua).send(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("bağlantı zaman aşımı"))??
+    .error_for_status()?;
     let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(30), resp.chunk())
+        .await
+        .map_err(|_| anyhow::anyhow!("veri akışı zaman aşımı"))??
+    {
         anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
         buf.extend_from_slice(&chunk);
     }
     Ok(buf)
+}
+
+pub(crate) fn append_range_param(url: &str, start: u64, end: u64) -> String {
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}range={start}-{end}")
+}
+
+async fn download_yt_stream_ranged(
+    http: &reqwest::Client,
+    url: &str,
+    total_size: u64,
+    cancel: &AtomicBool,
+    on_pct: &mut (dyn FnMut(u64) + Send),
+) -> anyhow::Result<Vec<u8>> {
+    if total_size == 0 {
+        return download_bytes_cancellable(http, url, innertube::UA, cancel).await;
+    }
+    let mut cur_url = url.to_owned();
+    let mut out = Vec::with_capacity(total_size.min(64 * 1024 * 1024) as usize);
+    let mut pos: u64 = 0;
+    let mut last_pct: u64 = 0;
+    let mut switched_host = false;
+
+    while pos < total_size {
+        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+        let end = (pos + RANGE_CHUNK_BYTES - 1).min(total_size - 1);
+        let mut tries = 0u32;
+        loop {
+            anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+            let ranged = append_range_param(&cur_url, pos, end);
+            let res: anyhow::Result<Vec<u8>> = async {
+                let mut resp = tokio::time::timeout(
+                    Duration::from_secs(20),
+                    http.get(&ranged).header("User-Agent", innertube::UA).send(),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("ses parçası bağlantı zaman aşımı"))??
+                .error_for_status()?;
+                let mut part = Vec::with_capacity((end - pos + 1) as usize);
+                while let Some(chunk) = tokio::time::timeout(Duration::from_secs(25), resp.chunk())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("ses parçası okuma zaman aşımı"))??
+                {
+                    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+                    part.extend_from_slice(&chunk);
+                }
+                Ok(part)
+            }
+            .await;
+
+            match res {
+                Ok(part) if !part.is_empty() => {
+                    pos += part.len() as u64;
+                    out.extend_from_slice(&part);
+                    let pct = (pos * 100 / total_size.max(1)).min(99);
+                    if pct >= last_pct + 10 {
+                        last_pct = pct;
+                        on_pct(pct);
+                    }
+                    break;
+                }
+                Ok(_) => {
+                    tries += 1;
+                    if tries >= 3 {
+                        anyhow::bail!("ses parçası boş döndü");
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    if msg.contains("cancelled") {
+                        return Err(e);
+                    }
+                    if !switched_host && let Some(next_host) = crate::stream::second_host(&cur_url) {
+                        log::warn!("stt audio: host failed ({msg}), trying second host");
+                        cur_url = next_host;
+                        switched_host = true;
+                        continue;
+                    }
+                    tries += 1;
+                    if tries >= 3 {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 async fn ensure_whisper_ready(
@@ -129,7 +219,7 @@ async fn ensure_whisper_ready(
         anyhow::ensure!(cfg!(all(windows, target_arch = "x86_64")), "Otomatik Whisper kurulumu şu an Windows x64 için destekleniyor.");
         on_status("AI altyazı motoru indiriliyor (whisper-cli)...");
         let zip_url = resolve_zip_url(http).await;
-        let zip_bytes = download_bytes_cancellable(http, &zip_url, "ytm-rs", 120, cancel).await?;
+        let zip_bytes = download_bytes_cancellable(http, &zip_url, "ytm-rs", cancel).await?;
         let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))?;
         for i in 0..archive.len() {
             let mut file = archive.by_index(i)?;
@@ -155,19 +245,22 @@ async fn ensure_whisper_ready(
 
     if !model.is_file() {
         on_status("Whisper Türkçe/Çoklu Dil modeli indiriliyor (~142 MB)...");
-        let mut resp = http
-            .get(MODEL_URL)
-            .header("User-Agent", "ytm-rs")
-            .timeout(Duration::from_secs(300))
-            .send()
-            .await?
-            .error_for_status()?;
+        let mut resp = tokio::time::timeout(
+            Duration::from_secs(30),
+            http.get(MODEL_URL).header("User-Agent", "ytm-rs").send(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("model bağlantı zaman aşımı"))??
+        .error_for_status()?;
         let tmp = model.with_extension("part");
         let mut out = std::fs::File::create(&tmp)?;
         let mut total: u64 = 0;
         let expected = resp.content_length().unwrap_or(148_000_000);
         let mut last_pct = 0u64;
-        while let Some(chunk) = resp.chunk().await? {
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(30), resp.chunk())
+            .await
+            .map_err(|_| anyhow::anyhow!("model indirme zaman aşımı"))??
+        {
             if cancel.load(Ordering::Relaxed) {
                 drop(out);
                 let _ = std::fs::remove_file(&tmp);
@@ -382,7 +475,10 @@ where
         Ok(s) => s,
         Err(_) => innertube::audio_stream(http, video_id, visitor_data, Want::Play).await?,
     };
-    let bytes = download_bytes_cancellable(http, &stream.url, innertube::UA, 120, &cancel).await?;
+    let bytes = download_yt_stream_ranged(http, &stream.url, stream.size, &cancel, &mut |pct| {
+        on_progress(Some(format!("Video sesi indiriliyor (%{pct})...")), None);
+    })
+    .await?;
     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
 
     on_progress(Some("Ses çözümleniyor...".to_owned()), None);
@@ -432,6 +528,7 @@ where
                 "auto",
                 "-t",
                 &threads.to_string(),
+                "-np",
                 "-oj",
                 "-of",
                 &pref_run.to_string_lossy(),
@@ -521,5 +618,17 @@ mod tests {
         assert_eq!(&bytes[8..12], b"WAVE");
         assert_eq!(&bytes[36..40], b"data");
         assert_eq!(bytes.len(), 44 + 6);
+    }
+
+    #[test]
+    fn appends_range_param_cleanly() {
+        assert_eq!(
+            append_range_param("https://rr1.googlevideo.com/videoplayback?itag=140", 0, 1023),
+            "https://rr1.googlevideo.com/videoplayback?itag=140&range=0-1023"
+        );
+        assert_eq!(
+            append_range_param("https://example.com/audio", 1024, 2047),
+            "https://example.com/audio?range=1024-2047"
+        );
     }
 }
