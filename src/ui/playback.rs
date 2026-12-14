@@ -864,15 +864,40 @@ impl App {
     /// everyone hears the same song at the same moment (and no reverb, which is only
     /// for here: downloads don't get it either). Fast with the pitch kept, the
     /// transpose can only go so low; it's held there, so what's shown is what's heard.
+    /// Cleanly stop audio/video playback and clear the current queue (used on mode switch
+    /// or closing YouTube mini bar).
+    pub(super) fn stop_playback(&mut self) {
+        self.audio.send(crate::audio::AudioCmd::Stop);
+        self.generation = self.alloc_generation();
+        self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
+        self.queue = super::queue::Queue::new(self.queue.repeat);
+        self.buffering = false;
+        self.resume_at = None;
+        self.resume_on_open_pending = false;
+        self.playing_as = None;
+        self.left_from = None;
+        self.ended = false;
+        self.video = None;
+        self.video_frame = None;
+        self.glow = None;
+        self.pip_popup_open = false;
+        self.speed = 1.0;
+        if let Some(d) = &self.discord {
+            d.set(None);
+        }
+        self.discord_sent = None;
+    }
+
     pub(super) fn sync_tempo(&mut self) {
-        let normal = self.jam.active() || !self.tempo_on;
-        if !normal {
+        let speed_on = !self.jam.active() && (self.tempo_on || self.app_mode == super::AppMode::YouTube);
+        let effects_on = !self.jam.active() && self.tempo_on;
+        if effects_on {
             self.transpose = self.transpose.max(crate::audio::tempo::lowest_semitones(self.speed, self.keep_pitch));
         }
-        self.audio.set_speed(if normal { 1.0 } else { self.speed });
+        self.audio.set_speed(if speed_on { self.speed } else { 1.0 });
         self.audio.set_keep_pitch(self.keep_pitch);
-        self.audio.set_pitch(if normal { 0 } else { self.transpose });
-        self.audio.set_reverb(if normal { 0 } else { self.reverb }, self.reverb_room);
+        self.audio.set_pitch(if effects_on { self.transpose } else { 0 });
+        self.audio.set_reverb(if effects_on { self.reverb } else { 0 }, self.reverb_room);
     }
 
     /// Speed, transpose or reverb moved off normal.

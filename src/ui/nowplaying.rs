@@ -30,7 +30,7 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
     if t <= 0.001 {
         // Closed: nothing to decode for. It picks up from the music's place when opened.
         app.drop_cover_clip(now);
-        if app.video.take().is_some() {
+        if !app.video_surface_active() && app.video.take().is_some() {
             app.video_frame = None;
             app.glow = None;
             app.restore_art();
@@ -639,7 +639,7 @@ fn np_content(app: &mut App, ui: &mut Ui, content: Rect, track: &crate::model::T
         }
         return;
     }
-    if app.video.take().is_some() {
+    if !app.video_surface_active() && app.video.take().is_some() {
         app.video_frame = None;
         app.glow = None;
         app.restore_art();

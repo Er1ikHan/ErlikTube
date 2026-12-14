@@ -1764,6 +1764,9 @@ impl App {
     // ---------------------------------------------------------------- navigation
 
     pub(super) fn switch_mode(&mut self, mode: AppMode) {
+        if self.app_mode != mode {
+            self.stop_playback();
+        }
         self.app_mode = mode;
         self.np_open = false;
         self.settings_open = false;
@@ -2182,7 +2185,27 @@ impl App {
         }
     }
 
+    pub(super) fn video_surface_active(&self) -> bool {
+        self.pip_popup_open || (matches!(self.page, Page::YtWatch(_)) && !self.yt_state.audio_only)
+    }
+
+    pub(super) fn show_bottom_bar(&self) -> bool {
+        if self.fullscreen {
+            return false;
+        }
+        match self.app_mode {
+            AppMode::Music => true,
+            AppMode::YouTube => !matches!(self.page, Page::YtWatch(_)) && self.current().is_some(),
+        }
+    }
+
     fn bar_height(&self) -> f32 {
+        if !self.show_bottom_bar() {
+            return 0.0;
+        }
+        if self.app_mode == AppMode::YouTube {
+            return 66.0;
+        }
         let c = &self.look().chrome;
         if c.player_bar == crate::preset::PlayerBar::Floating { c.bar_height + c.bar_margin[1] } else { c.bar_height }
     }
@@ -2478,7 +2501,7 @@ impl eframe::App for App {
         for a in std::mem::take(&mut self.actions) {
             self.apply(a);
         }
-        if std::mem::take(&mut self.resume_on_open_pending) {
+        if !self.startup_picker_open && std::mem::take(&mut self.resume_on_open_pending) {
             self.resume_on_open();
         }
         jam::tick(self);
@@ -2615,6 +2638,8 @@ impl eframe::App for App {
             }
         } else if np_transition {
             pace::repaint_after(ctx, Duration::from_millis(33));
+        } else if playing && self.video_surface_active() {
+            pace::repaint_after(ctx, Duration::from_millis(16));
         } else if playing && !self.np_open && !self.mini.busy() && widgets::equalizer_shown(ctx) {
             // The playing row's bars need a steady, full rate to read as smooth.
             pace::repaint_after(ctx, Duration::from_millis(16));
@@ -2790,50 +2815,62 @@ impl eframe::App for App {
             ctx.set_sublayer(nowplaying::layer(), bar);
             bar
         });
-        if !self.fullscreen {
-            let pages = theme::set_mode(&ctx, bar_light);
-            let floating = look.chrome.player_bar == crate::preset::PlayerBar::Floating;
-            let bar_alpha = app_style.bar_alpha.clamp(0.0, 1.0);
-            let frame = if floating {
-                let [x, y] = look.chrome.bar_margin;
-                egui::Frame::new().inner_margin(egui::Margin { left: x as i8, right: x as i8, top: 0, bottom: y as i8 })
+        if self.show_bottom_bar() {
+            if self.app_mode == AppMode::YouTube {
+                let pages = theme::set_mode(&ctx, light);
+                let fill = shell::bar_fill(shell::flat_bar_color(self), look, app_style.bar_alpha.clamp(0.0, 1.0));
+                egui::Panel::bottom("yt-player")
+                    .resizable(false)
+                    .exact_size(66.0)
+                    .frame(egui::Frame::new().fill(fill).stroke(egui::Stroke::new(1.0, theme::glass(0.1))))
+                    .show_separator_line(false)
+                    .show(ui, |ui| youtube::mini_bar(self, ui, now));
+                theme::set_mode(&ctx, pages);
             } else {
-                let fill = match look.chrome.bar_np_alpha.filter(|_| self.np_open) {
-                    Some(a) => theme::shade(a),
-                    None => shell::bar_fill(shell::flat_bar_color(self), look, bar_alpha),
+                let pages = theme::set_mode(&ctx, bar_light);
+                let floating = look.chrome.player_bar == crate::preset::PlayerBar::Floating;
+                let bar_alpha = app_style.bar_alpha.clamp(0.0, 1.0);
+                let frame = if floating {
+                    let [x, y] = look.chrome.bar_margin;
+                    egui::Frame::new().inner_margin(egui::Margin { left: x as i8, right: x as i8, top: 0, bottom: y as i8 })
+                } else {
+                    let fill = match look.chrome.bar_np_alpha.filter(|_| self.np_open) {
+                        Some(a) => theme::shade(a),
+                        None => shell::bar_fill(shell::flat_bar_color(self), look, bar_alpha),
+                    };
+                    let mut f = egui::Frame::new().fill(fill);
+                    if (app_style.bar_border || look.chrome.bar_border_alpha.is_some()) && (look.chrome.bar_np_border || !self.np_open) && !look.chrome.bar_edge_top {
+                        f = f.stroke(egui::Stroke::new(1.0, theme::glass(look.chrome.bar_border_alpha.unwrap_or(0.1))));
+                    }
+                    f
                 };
-                let mut f = egui::Frame::new().fill(fill);
-                if (app_style.bar_border || look.chrome.bar_border_alpha.is_some()) && (look.chrome.bar_np_border || !self.np_open) && !look.chrome.bar_edge_top {
-                    f = f.stroke(egui::Stroke::new(1.0, theme::glass(look.chrome.bar_border_alpha.unwrap_or(0.1))));
-                }
-                f
-            };
-            egui::Panel::bottom("player").resizable(false)
-                .exact_size(self.bar_height())
-                // Over now playing its fill goes on the bar's own layer, with the rest of it.
-                .frame(if over_np.is_some() && !floating { egui::Frame::new() } else { frame })
-                .show_separator_line(false)
-                .show(ui, |ui| {
-                    if bar_light != light {
-                        ui.style_mut().visuals = ctx.global_style().visuals.clone();
-                    }
-                    if floating {
-                        // Drawn over the page once that's down, for it to frost.
-                        floating_slot = Some(ui.max_rect());
-                        return;
-                    }
-                    match over_np {
-                        Some(layer) => {
-                            let r = ui.max_rect();
-                            let mut bar = ui.new_child(egui::UiBuilder::new().layer_id(layer).max_rect(r));
-                            bar.painter().add(frame.paint(r));
-                            bar_layer_state(&ctx, layer, r);
-                            shell::player_bar(self, &mut bar, now)
+                egui::Panel::bottom("player").resizable(false)
+                    .exact_size(self.bar_height())
+                    // Over now playing its fill goes on the bar's own layer, with the rest of it.
+                    .frame(if over_np.is_some() && !floating { egui::Frame::new() } else { frame })
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        if bar_light != light {
+                            ui.style_mut().visuals = ctx.global_style().visuals.clone();
                         }
-                        None => shell::player_bar(self, ui, now),
-                    }
-                });
-            theme::set_mode(&ctx, pages);
+                        if floating {
+                            // Drawn over the page once that's down, for it to frost.
+                            floating_slot = Some(ui.max_rect());
+                            return;
+                        }
+                        match over_np {
+                            Some(layer) => {
+                                let r = ui.max_rect();
+                                let mut bar = ui.new_child(egui::UiBuilder::new().layer_id(layer).max_rect(r));
+                                bar.painter().add(frame.paint(r));
+                                bar_layer_state(&ctx, layer, r);
+                                shell::player_bar(self, &mut bar, now)
+                            }
+                            None => shell::player_bar(self, ui, now),
+                        }
+                    });
+                theme::set_mode(&ctx, pages);
+            }
         }
         self.queue_float = None;
         if self.fullscreen || covered {
@@ -2977,18 +3014,20 @@ impl eframe::App for App {
         if self.np_open {
             self.settings_open = false;
         }
-        let under_bar = if self.fullscreen { 0.0 } else { self.bar_height() };
+        let under_bar = if self.show_bottom_bar() { self.bar_height() } else { 0.0 };
         pages::settings_sheet(self, &ctx, screen.with_max_y(screen.bottom() - under_bar));
         if np > 0.001 {
             theme::set_mode(&ctx, false);
             nowplaying::overlay(self, &ctx, now);
-        } else if self.cover_clip.is_some() || self.video.is_some() {
+        } else if (self.cover_clip.is_some() || self.video.is_some()) && !self.video_surface_active() {
             // Now playing's closed, and its own cleanup only runs while it's drawn.
             self.drop_cover_clip(now);
             self.video = None;
             self.video_frame = None;
             self.glow = None;
             self.restore_art();
+        } else if self.cover_clip.is_some() {
+            self.drop_cover_clip(now);
         }
         theme::set_mode(&ctx, bar_light);
         self.draw_dialog(&ctx);

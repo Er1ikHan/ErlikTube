@@ -24,8 +24,8 @@
   </p>
 </div>
 
-> **YouTube + YouTube Music Dual Mode & ErlikLyrics Companion (v0.5.0-erlik):**
-> Bu fork, **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** (**GPL-3.0**) temel alınarak **%100 native Rust / egui / OpenH264** tam **YouTube modu** (açılışta **YouTube / YouTube Music** seçimi, anlık kenar çubuğu geçişi, Ana Sayfa, Abonelikler, Kitaplık, tam YouTube Arama, Kanal sayfaları, orijinal YouTube İzleme ekranı), bağımsız her zaman üstte **Pop-Out PiP** video penceresi, çift modlu **Discord Rich Presence** (`Watching` / `Listening`) ve yalnızca YouTube Music modunda çalışan **ErlikLyrics SMTC izolasyonu** eklenerek hazırlanmıştır.
+> **YouTube + YouTube Music Dual Mode & ErlikLyrics Companion (v0.5.1-erlik):**
+> Bu fork, **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** (**GPL-3.0**) temel alınarak **%100 native Rust / egui / OpenH264** tam **YouTube modu** (açılışta **YouTube / YouTube Music** seçimi, anlık kenar çubuğu geçişi ve eski oynatmanın temiz durdurulması, Ana Sayfa, Abonelikler, Kitaplık, tam YouTube Arama, Kanal sayfaları, hover/pause oynatıcı overlay'li orijinal YouTube İzleme ekranı, dinamik YouTube mini alt barı), bağımsız her zaman üstte **Pop-Out PiP** video penceresi, çift modlu **Discord Rich Presence** (`Watching` / `Listening`) ve yalnızca YouTube Music modunda çalışan **ErlikLyrics SMTC izolasyonu** eklenerek hazırlanmıştır.
 > - **ErlikLyrics Mod (Modrinth):** https://modrinth.com/mod/erliklyrics · **GitHub:** https://github.com/Er1ikHan/ErlikLyrics · **Detaylar:** [ERLIKLYRICS.md](ERLIKLYRICS.md) · **İndir:** [Releases](https://github.com/Er1ikHan/ytm-rs/releases)
 
 <p align="center">

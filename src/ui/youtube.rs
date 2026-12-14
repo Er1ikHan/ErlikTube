@@ -524,8 +524,7 @@ pub(super) fn watch(app: &mut App, ui: &mut Ui, video_id: &str, _now: f64) {
 fn watch_primary(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatchData>) {
     let stage_w = ui.available_width().max(320.0);
     let stage_h = (stage_w * 9.0 / 16.0).clamp(180.0, 560.0);
-    let (stage_rect, stage_resp) = ui.allocate_exact_size(vec2(stage_w, stage_h), Sense::click());
-    let stage_resp = stage_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let (stage_rect, _) = ui.allocate_exact_size(vec2(stage_w, stage_h), Sense::hover());
 
     ui.painter().rect_filled(stage_rect, CornerRadius::same(12), Color32::BLACK);
 
@@ -553,6 +552,16 @@ fn watch_primary(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatch
             let fallback_url = format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg");
             paint_thumb_16_9(ui, stage_rect, &fallback_url, 12.0);
             ui.painter().rect_filled(stage_rect, CornerRadius::same(12), theme::shade(0.35));
+            let loading = app.video.as_ref().is_some_and(|(id, p)| id == &track.id && p.as_ref().is_none_or(|pl| !pl.failed()));
+            if loading {
+                ui.painter().text(
+                    stage_rect.center() + vec2(0.0, 32.0),
+                    Align2::CENTER_CENTER,
+                    "Video akışı hazırlanıyor…",
+                    theme::regular(13.0),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+                );
+            }
             widgets::icon_at(ui, stage_rect.center(), icon::PLAY, 38.0, Color32::from_rgba_unmultiplied(255, 255, 255, 210));
         }
     } else {
@@ -568,6 +577,47 @@ fn watch_primary(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatch
         );
     }
 
+    // Keyboard shortcuts on YouTube Watch: K = play/pause, M = mute, F = fullscreen
+    if !ui.ctx().egui_wants_keyboard_input() {
+        let (k, m, f) = ui.input(|i| {
+            let bare = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
+            (
+                bare && i.key_pressed(egui::Key::K),
+                bare && i.key_pressed(egui::Key::M),
+                bare && i.key_pressed(egui::Key::F),
+            )
+        });
+        if k {
+            app.toggle();
+        }
+        if m {
+            super::mini::toggle_mute(app, ui);
+        }
+        if f {
+            app.np_open = true;
+            app.set_video_fullscreen(ui.ctx(), true);
+        }
+    }
+
+    // YouTube-style hover / paused bottom overlay bar
+    let q_pop_id = ui.scope_id().with("yt-q-pop");
+    let s_pop_id = ui.scope_id().with("yt-s-pop");
+    let pop_open = ui.data(|d| d.get_temp::<bool>(q_pop_id).unwrap_or(false) || d.get_temp::<bool>(s_pop_id).unwrap_or(false));
+    let hovered = ui.rect_contains_pointer(stage_rect) || pop_open;
+    let show_controls = hovered || !app.playing() || app.buffering;
+    let ov_alpha = theme::anim_bool(ui.ctx(), ui.scope_id().with("yt-ov-a"), show_controls, 0.16);
+
+    let overlay_h = 60.0_f32.min(stage_rect.height() * 0.45);
+    let overlay_r = Rect::from_min_max(pos2(stage_rect.left(), stage_rect.bottom() - overlay_h), stage_rect.max);
+    let click_rect = if ov_alpha > 0.05 {
+        Rect::from_min_max(stage_rect.min, pos2(stage_rect.right(), overlay_r.top()))
+    } else {
+        stage_rect
+    };
+
+    let stage_resp = ui
+        .interact(click_rect, ui.scope_id().with(("yt-stage-click", video_id)), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     if stage_resp.double_clicked() {
         app.np_open = true;
         app.set_video_fullscreen(ui.ctx(), true);
@@ -575,45 +625,118 @@ fn watch_primary(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatch
         app.toggle();
     }
 
-    // Inline YouTube transport & Pop-Out PiP bar
-    ui.add_space(8.0);
-    let pos_secs = app.current_at().as_secs_f32();
-    let total_secs = app.audio.status.duration().map(|d| d.as_secs_f32()).or_else(|| track.duration.map(|d| d as f32)).unwrap_or(0.0);
-
-    ui.horizontal_wrapped(|ui| {
-        let play_lbl = if app.playing() || app.buffering { icon::PAUSE } else { icon::PLAY };
-        if widgets::pill(ui, &play_lbl.to_string(), None, true).clicked() {
-            app.toggle();
-        }
-        ui.label(
-            RichText::new(format!("{} / {}", fmt_time(pos_secs as u32), fmt_time(total_secs as u32)))
-                .font(theme::regular(12.5))
-                .color(theme::text_dim()),
+    if ov_alpha > 0.02 {
+        ui.painter().rect_filled(
+            overlay_r,
+            CornerRadius { nw: 0, ne: 0, sw: 12, se: 12 },
+            Color32::from_rgba_unmultiplied(0, 0, 0, (205.0 * ov_alpha) as u8),
         );
 
-        let mut seek_val = pos_secs;
-        let max_s = total_secs.max(1.0);
-        let slider = egui::Slider::new(&mut seek_val, 0.0..=max_s).show_value(false);
-        let sr = ui.add_sized(vec2((ui.available_width() - 320.0).max(90.0), 18.0), slider);
-        if sr.changed() || sr.drag_stopped() {
-            app.seek_to(std::time::Duration::from_secs_f32(seek_val));
+        let pos_secs = app.current_at().as_secs_f32();
+        let total_secs = app.audio.status.duration().map(|d| d.as_secs_f32()).or_else(|| track.duration.map(|d| d as f32)).unwrap_or(0.0);
+
+        // Red progress bar along the top edge of overlay
+        let bar_hit = Rect::from_min_max(
+            pos2(overlay_r.left() + 12.0, overlay_r.top() + 2.0),
+            pos2(overlay_r.right() - 12.0, overlay_r.top() + 16.0),
+        );
+        let seek_resp = ui.interact(bar_hit, ui.scope_id().with("yt-ov-seek"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let thick = if seek_resp.hovered() || seek_resp.dragged() { 5.0 } else { 3.0 };
+        let track_line = Rect::from_center_size(bar_hit.center(), vec2(bar_hit.width(), thick));
+        ui.painter().rect_filled(track_line, CornerRadius::same(2), Color32::from_rgba_unmultiplied(255, 255, 255, (75.0 * ov_alpha) as u8));
+        let frac = if total_secs > 0.0 { (pos_secs / total_secs).clamp(0.0, 1.0) } else { 0.0 };
+        let filled = Rect::from_min_max(track_line.min, pos2(track_line.left() + track_line.width() * frac, track_line.bottom()));
+        let yt_red = Color32::from_rgba_unmultiplied(255, 28, 48, (255.0 * ov_alpha) as u8);
+        ui.painter().rect_filled(filled, CornerRadius::same(2), yt_red);
+        if seek_resp.hovered() || seek_resp.dragged() {
+            ui.painter().circle_filled(pos2(filled.right(), track_line.center().y), 6.5, yt_red);
+        }
+        if (seek_resp.clicked() || seek_resp.dragged()) && total_secs > 0.0 {
+            if let Some(p) = seek_resp.interact_pointer_pos() {
+                let t = ((p.x - track_line.left()) / track_line.width().max(1.0)).clamp(0.0, 1.0);
+                app.seek_to(std::time::Duration::from_secs_f32(t * total_secs));
+            }
         }
 
-        let pip_label = if app.pip_popup_open { "PiP Kapat" } else { "Pop-Out PiP" };
-        if widgets::pill(ui, pip_label, Some(icon::PICTURE_IN_PICTURE), app.pip_popup_open).clicked() {
-            app.pip_popup_open = !app.pip_popup_open;
-        }
-        let audio_lbl = if app.yt_state.audio_only { "Videoyu Aç" } else { "Sadece Ses" };
-        if widgets::chip(ui, audio_lbl, app.yt_state.audio_only).clicked() {
-            app.yt_state.audio_only = !app.yt_state.audio_only;
-        }
-        if widgets::chip(ui, "Tam Ekran", false).clicked() {
-            app.np_open = true;
-            app.set_video_fullscreen(ui.ctx(), true);
-        }
-    });
+        // Control row
+        let ctl_r = Rect::from_min_max(pos2(overlay_r.left() + 10.0, bar_hit.bottom()), pos2(overlay_r.right() - 10.0, overlay_r.bottom() - 4.0));
+        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(ctl_r).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        cui.multiply_opacity(ov_alpha);
+        cui.spacing_mut().item_spacing.x = 6.0;
 
-    ui.add_space(10.0);
+        let play_glyph = if app.playing() || app.buffering { icon::PAUSE } else { icon::PLAY };
+        if ov_icon_btn(&mut cui, "play", play_glyph, 18.0, "Oynat / Duraklat (K)", false) {
+            app.toggle();
+        }
+        if ov_icon_btn(&mut cui, "next", icon::SKIP_FORWARD, 17.0, "Sonraki Video", false) {
+            app.next();
+        }
+        let mut vol = app.audio.volume();
+        let vol_glyph = if vol == 0.0 { icon::VOLUME_X } else if vol < 0.5 { icon::VOLUME_1 } else { icon::VOLUME_2 };
+        if ov_icon_btn(&mut cui, "mute", vol_glyph, 17.0, "Sesi Aç / Kapat (M)", false) {
+            super::mini::toggle_mute(app, &cui);
+        }
+        let vs = cui.add_sized(vec2(68.0, 18.0), egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false));
+        if vs.changed() {
+            app.audio.set_volume(vol);
+        }
+        cui.add_space(4.0);
+        cui.label(
+            RichText::new(format!("{} / {}", fmt_time(pos_secs as u32), fmt_time(total_secs as u32)))
+                .font(theme::regular(12.0))
+                .color(Color32::WHITE),
+        );
+
+        // Right-aligned controls inside overlay
+        cui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if ov_icon_btn(ui, "full", icon::EXPAND, 16.0, "Tam Ekran (F)", false) {
+                app.np_open = true;
+                app.set_video_fullscreen(ui.ctx(), true);
+            }
+            if ov_icon_btn(ui, "pip", icon::PICTURE_IN_PICTURE, 16.0, if app.pip_popup_open { "PiP Kapat" } else { "Pop-Out PiP" }, app.pip_popup_open) {
+                app.pip_popup_open = !app.pip_popup_open;
+            }
+            if ov_icon_btn(ui, "audio-only", icon::HEADPHONES, 16.0, if app.yt_state.audio_only { "Videoyu Aç" } else { "Sadece Ses" }, app.yt_state.audio_only) {
+                app.yt_state.audio_only = !app.yt_state.audio_only;
+            }
+
+            // Quality popup button
+            let q_btn = ui.add(egui::Button::new(RichText::new(format!("{}p", app.video_quality)).font(theme::semibold(11.5)).color(Color32::WHITE)).fill(Color32::from_rgba_unmultiplied(255, 255, 255, 28)).corner_radius(CornerRadius::same(6)))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Video Kalitesi");
+            let mut q_open = false;
+            widgets::menu_popup(&q_btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).align(egui::RectAlign::TOP_END).show(|ui| {
+                q_open = true;
+                for q in super::VIDEO_QUALITIES {
+                    if ui.selectable_label(app.video_quality == q, format!("{q}p")).clicked() {
+                        nowplaying::set_video_quality(app, q);
+                        ui.close();
+                    }
+                }
+            });
+            ui.ctx().data_mut(|d| d.insert_temp(q_pop_id, q_open));
+
+            // Speed popup button
+            let sp_lbl = if (app.speed - 1.0).abs() < 0.01 { "1x".to_owned() } else { format!("{:.2}x", app.speed).trim_end_matches('0').trim_end_matches('.').to_owned() + "x" };
+            let s_btn = ui.add(egui::Button::new(RichText::new(sp_lbl).font(theme::semibold(11.5)).color(Color32::WHITE)).fill(Color32::from_rgba_unmultiplied(255, 255, 255, 28)).corner_radius(CornerRadius::same(6)))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Oynatma Hızı");
+            let mut s_open = false;
+            widgets::menu_popup(&s_btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).align(egui::RectAlign::TOP_END).show(|ui| {
+                s_open = true;
+                for s in [0.5_f32, 0.75, 1.0, 1.25, 1.5, 2.0] {
+                    if ui.selectable_label((app.speed - s).abs() < 0.01, format!("{s}x")).clicked() {
+                        app.speed = s;
+                        ui.close();
+                    }
+                }
+            });
+            ui.ctx().data_mut(|d| d.insert_temp(s_pop_id, s_open));
+        });
+    }
+
+    ui.add_space(12.0);
     let title = wd.and_then(|d| d.video.as_ref()).map(|v| v.title.as_str()).filter(|s| !s.is_empty()).unwrap_or(&track.title);
     ui.label(RichText::new(title).font(theme::bold(20.0)).color(theme::text()));
     ui.add_space(6.0);
@@ -1042,4 +1165,106 @@ fn load_more_btn(ui: &mut Ui, loading: bool) -> bool {
     } else {
         widgets::pill(ui, "Daha Fazla Yükle", None, false).clicked()
     }
+}
+
+fn ov_icon_btn(ui: &mut Ui, id: &str, glyph: char, size: f32, tip: &str, active: bool) -> bool {
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+    if resp.hovered() || active {
+        let fill = if active { Color32::from_rgba_unmultiplied(255, 48, 72, 160) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 36) };
+        ui.painter().circle_filled(r.center(), 14.0, fill);
+    }
+    widgets::icon_at(ui, r.center(), glyph, size, Color32::WHITE);
+    let _ = id;
+    resp.clicked()
+}
+
+/// Clean YouTube-only bottom mini bar shown when browsing other YouTube pages while a video plays.
+pub(super) fn mini_bar(app: &mut App, ui: &mut Ui, _now: f64) {
+    let Some(track) = app.current().cloned() else { return };
+    let full = ui.max_rect();
+
+    let pos_secs = app.current_at().as_secs_f32();
+    let total_secs = app.audio.status.duration().map(|d| d.as_secs_f32()).or_else(|| track.duration.map(|d| d as f32)).unwrap_or(0.0);
+
+    // Top clickable red progress line
+    let prog_hit = Rect::from_min_max(full.min, pos2(full.right(), full.top() + 8.0));
+    let pr = ui.interact(prog_hit, ui.scope_id().with("yt-mini-seek"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let line = Rect::from_min_max(full.min, pos2(full.right(), full.top() + if pr.hovered() || pr.dragged() { 4.0 } else { 2.5 }));
+    ui.painter().rect_filled(line, 0.0, theme::glass(0.14));
+    let frac = if total_secs > 0.0 { (pos_secs / total_secs).clamp(0.0, 1.0) } else { 0.0 };
+    ui.painter().rect_filled(Rect::from_min_max(line.min, pos2(line.left() + line.width() * frac, line.bottom())), 0.0, theme::RED);
+    if (pr.clicked() || pr.dragged()) && total_secs > 0.0 {
+        if let Some(p) = pr.interact_pointer_pos() {
+            let t = ((p.x - line.left()) / line.width().max(1.0)).clamp(0.0, 1.0);
+            app.seek_to(std::time::Duration::from_secs_f32(t * total_secs));
+        }
+    }
+
+    let inner = Rect::from_min_max(pos2(full.left() + 14.0, full.top() + 8.0), pos2(full.right() - 14.0, full.bottom() - 4.0));
+    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    row.spacing_mut().item_spacing.x = 10.0;
+
+    // Left: thumbnail + title/channel (click returns to YtWatch)
+    let thumb_r = Rect::from_min_size(pos2(inner.left(), inner.center().y - 22.0), vec2(78.0, 44.0));
+    let thumb_resp = row.allocate_rect(thumb_r, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Videoya Dön");
+    let thumb_url = format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", track.id);
+    paint_thumb_16_9(&row, thumb_r, &thumb_url, 6.0);
+    if thumb_resp.clicked() {
+        app.actions.push(Action::Go(Page::YtWatch(track.id.clone())));
+    }
+
+    let title_w = (inner.width() * 0.34).clamp(110.0, 320.0);
+    let (tr, t_resp) = row.allocate_exact_size(vec2(title_w, 40.0), Sense::click());
+    let t_resp = t_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Videoya Dön");
+    widgets::text_at_elided(&row, pos2(tr.left(), tr.top() + 2.0), &track.title, theme::semibold(13.5), theme::text(), title_w);
+    widgets::text_at_elided(&row, pos2(tr.left(), tr.top() + 21.0), &track.artist_line(), theme::regular(12.0), theme::text_dim(), title_w);
+    if t_resp.clicked() {
+        app.actions.push(Action::Go(Page::YtWatch(track.id.clone())));
+    }
+
+    // Center controls
+    let play_glyph = if app.playing() || app.buffering { icon::PAUSE } else { icon::PLAY };
+    if widgets::pill(&mut row, &play_glyph.to_string(), None, true).clicked() {
+        app.toggle();
+    }
+    let next_r = row.allocate_exact_size(Vec2::splat(30.0), Sense::click()).1.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Sonraki");
+    widgets::icon_at(&row, next_r.rect.center(), icon::SKIP_FORWARD, 17.0, theme::text());
+    if next_r.clicked() {
+        app.next();
+    }
+    row.label(RichText::new(format!("{} / {}", fmt_time(pos_secs as u32), fmt_time(total_secs as u32))).font(theme::regular(12.0)).color(theme::text_dim()));
+
+    // Right controls
+    row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let close_r = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click()).1.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Videoyu Kapat");
+        if close_r.hovered() {
+            ui.painter().circle_filled(close_r.rect.center(), 14.0, theme::glass(0.12));
+        }
+        widgets::icon_at(ui, close_r.rect.center(), icon::X, 16.0, theme::text_dim());
+        if close_r.clicked() {
+            app.stop_playback();
+            return;
+        }
+
+        if widgets::chip(ui, "Videoya Dön", false).clicked() {
+            app.actions.push(Action::Go(Page::YtWatch(track.id.clone())));
+        }
+        if widgets::chip(ui, if app.pip_popup_open { "PiP Açık" } else { "PiP" }, app.pip_popup_open).clicked() {
+            app.pip_popup_open = !app.pip_popup_open;
+        }
+
+        let mut vol = app.audio.volume();
+        ui.add_sized(vec2(70.0, 18.0), egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false));
+        if (vol - app.audio.volume()).abs() > 0.001 {
+            app.audio.set_volume(vol);
+        }
+        let vol_glyph = if vol == 0.0 { icon::VOLUME_X } else if vol < 0.5 { icon::VOLUME_1 } else { icon::VOLUME_2 };
+        let mr = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click()).1.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Sessiz");
+        widgets::icon_at(ui, mr.rect.center(), vol_glyph, 17.0, theme::text_dim());
+        if mr.clicked() {
+            super::mini::toggle_mute(app, ui);
+        }
+    });
 }

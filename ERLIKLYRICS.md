@@ -11,11 +11,11 @@ Bu depo, **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** (**GPL-
 
 ---
 
-## `v0.5.0-erlik` ile Gelen Yeni Özellikler (YouTube Desteği)
+## `v0.5.1-erlik` ile Gelen Özellikler & İyileştirmeler (YouTube Desteği)
 
-### 1. Açılışta Mod Seçimi & Anlık Kenar Çubuğu Geçişi
+### 1. Açılışta Mod Seçimi, Anlık Geçiş & Temiz Durdurma
 - Uygulama her açılışta **YouTube** veya **YouTube Music** modunu soran modern açılış ekranıyla başlar ("seçimi hatırla" kilidi olmadan her açılışta sorar).
-- Uygulama açıkken kapatmaya gerek kalmadan sol kenar çubuğunun üstündeki **Music | YouTube** seçicisinden tek tıkla modlar arasında anında geçiş yapılabilir.
+- Uygulama açıkken kapatmaya gerek kalmadan sol kenar çubuğunun üstündeki **Music | YouTube** seçicisinden tek tıkla modlar arasında geçiş yapılır; önceki modun oynatması, video çözücüsü ve kuyruğu temizce durdurulur.
 
 ### 2. %100 Native Rust + `egui` + `OpenH264` YouTube Modu (`src/ytweb.rs`, `src/ui/youtube.rs`)
 Tarayıcı veya WebView kullanmadan doğrudan YouTube'un `InnerTube WEB` API'sini mevcut Google oturum çerezleriyle (`SAPISIDHASH`) çalıştırır:
@@ -24,7 +24,8 @@ Tarayıcı veya WebView kullanmadan doğrudan YouTube'un `InnerTube WEB` API'sin
 - **YouTube Kitaplığı:** **Geçmiş** (`FEhistory`), **Daha Sonra İzle** (`VLWL`), **Beğenilen Videolar** (`VLLL`) ve **Oynatma Listeleri** (`FEplaylist_aggregation`).
 - **Tam YouTube Araması:** Müzik filtresi olmadan tüm YouTube'da **Tümü**, **Videolar**, **Kanallar** ve **Oynatma Listeleri** filtreleriyle arama.
 - **Kanal Sayfaları (`UC...`):** Kanal başlığı, abone sayısı, avatar/banner, açıklama ve kanal video akışı.
-- **Orijinal YouTube İzleme Deneyimi (`Page::YtWatch`):** Bir videoya tıklandığında video doğrudan açık olarak sol sütunda 16:9 canlı OpenH264 oynatıcı, seek/ses kontrolleri, **Sadece Ses / Videoyu Aç** geçişi, **Pop-Out PiP**, tam ekran, video açıklaması ve **Yorumlar**; sağ sütunda ise **Sıradaki / Önerilen Videolar** listesi açılır.
+- **Orijinal YouTube İzleme & Hover/Pause Overlay (`Page::YtWatch`):** Bir videoya tıklandığında video doğrudan açık olarak sol sütunda 16:9 canlı OpenH264 oynatıcı açılır; video üzerine gelindiğinde veya duraklatıldığında beliren oynatıcı katmanında kırmızı progress/seek çubuğu, ses, **Kalite seçici (360p–1080p)**, **Hız seçici (0.5x–2x)**, **Sadece Ses**, **Pop-Out PiP**, **Tam Ekran**, `K`/`M`/`F` kısayolları, video açıklaması ve **Yorumlar**; sağ sütunda ise **Sıradaki Videolar** bulunur.
+- **Dinamik YouTube Alt Barı:** İzleme ekranında ve boştayken alt bar tamamen gizlenir; Ana Sayfa/Arama/Kanal sayfalarında video oynarken müzik butonlarından arındırılmış sade **YouTube Mini Barı** (küçük resim, kırmızı süre çubuğu, Oynat/Duraklat, Sonraki, Ses, PiP, Videoya Dön ve Kapat) görünür.
 
 ### 3. Bağımsız Her Zaman Üstte Pop-Out PiP Penceresi
 - Oynatma çubuğundan veya YouTube izleme ekranından tek tıkla açılan **bağımsız yüzen (Always-on-Top) Pop-Out PiP penceresi** (`egui` secondary viewport).
@@ -51,7 +52,7 @@ Discord RPC her iki modda da otomatik uyarlanır:
 ## Hızlı Kurulum (Windows)
 
 1. **YouTube + YouTube Music Uygulaması (`ytm-rs`):**
-   - [Releases](https://github.com/Er1ikHan/ytm-rs/releases) sayfasından güncel `ytm-rs-0.5.0-erlik-windows-x64.zip` paketini veya kurulum dosyasını indirip çalıştırın.
+   - [Releases](https://github.com/Er1ikHan/ytm-rs/releases) sayfasından güncel `ytm-rs-0.5.1-erlik-windows-x64.zip` paketini veya kurulum dosyasını indirip çalıştırın.
 2. **Minecraft Modu (`ErlikLyrics`):**
    - [Modrinth](https://modrinth.com/mod/erliklyrics) veya [GitHub Releases](https://github.com/Er1ikHan/ErlikLyrics/releases) sayfasından `ErlikLyrics-1.0.0+mc26.2.jar` dosyasını indirip Minecraft 26.2 Fabric (`mods/`) klasörüne ekleyin.
 
