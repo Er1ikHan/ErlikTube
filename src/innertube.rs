@@ -14,6 +14,7 @@ use crate::locale::ENGLISH;
 
 pub const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 pub const IOS_PRODUCER_UA: &str = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+pub const ANDROID_VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 
 /// The audio format a stream is picked in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -203,28 +204,90 @@ pub struct VideoStream {
     /// First and last byte of the fragment index.
     pub index: (u64, u64),
     pub size: u64,
+    /// Distinct supported heights offered by this video, descending (e.g. `[2160, 1440, 1080, 720, 480, 360]`).
+    pub available_heights: Vec<u32>,
 }
 
-/// The best of `formats` at most `max_height` tall. Of two as tall, the lower frame rate:
-/// a 60 fps video takes twice the decoding, which 720p already can't keep up with.
-fn pick_video(formats: &[Value], max_height: u64) -> Option<VideoStream> {
+fn codec_rank_for_height(mime: &str, allow_av1: bool, allow_vp9: bool) -> Option<(u8, u8)> {
+    if !mime.starts_with("video/mp4") {
+        return None;
+    }
+    if mime.contains("avc1") {
+        // Prefer H.264 for <=1080p (fastest decode), still supported at any height if present.
+        Some((3, 1))
+    } else if allow_vp9 && (mime.contains("vp09") || mime.contains("vp9")) {
+        Some((2, 3))
+    } else if allow_av1 && mime.contains("av01") {
+        Some((1, 2))
+    } else {
+        None
+    }
+}
+
+/// The best of `formats` at most `max_height` tall (0 = uncapped), supporting H.264 plus
+/// hardware/WMF AV1 & VP9 for 2K/4K/8K playback when available.
+fn pick_video_with_codecs(formats: &[Value], max_height: u64, allow_av1: bool, allow_vp9: bool) -> Option<VideoStream> {
     let range = |v: &Value| Some((v["start"].as_str()?.parse().ok()?, v["end"].as_str()?.parse().ok()?));
-    formats
+    let usable: Vec<(&Value, u32, (u8, u8))> = formats
         .iter()
-        .filter(|f| f["mimeType"].as_str().is_some_and(|m| m.starts_with("video/mp4") && m.contains("avc1")))
-        .filter(|f| f["height"].as_u64().is_some_and(|h| h <= max_height))
-        .max_by_key(|f| (f["height"].as_u64(), std::cmp::Reverse(f["fps"].as_u64())))
-        .and_then(|f| {
-            let (_, init_end) = range(&f["initRange"])?;
-            let size = f["contentLength"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
-            Some(VideoStream { url: f["url"].as_str()?.to_owned(), width: f["width"].as_u64()? as u32, height: f["height"].as_u64()? as u32, init_end, index: range(&f["indexRange"])?, size })
+        .filter_map(|f| {
+            let mime = f["mimeType"].as_str()?;
+            let ranks = codec_rank_for_height(mime, allow_av1, allow_vp9)?;
+            let h = f["height"].as_u64()? as u32;
+            let _ = f["url"].as_str()?;
+            let _ = range(&f["initRange"])?;
+            let _ = range(&f["indexRange"])?;
+            Some((f, h, ranks))
         })
+        .collect();
+    if usable.is_empty() {
+        return None;
+    }
+    let mut available_heights: Vec<u32> = usable.iter().map(|(_, h, _)| *h).collect();
+    available_heights.sort_unstable_by(|a, b| b.cmp(a));
+    available_heights.dedup();
+
+    let (chosen, _, _) = usable
+        .into_iter()
+        .filter(|(_, h, _)| max_height == 0 || (*h as u64) <= max_height)
+        .max_by_key(|(f, h, ranks)| {
+            let crank = if *h <= 1080 { ranks.0 } else { ranks.1 };
+            (*h as u64, crank, std::cmp::Reverse(f["fps"].as_u64()))
+        })?;
+    let (_, init_end) = range(&chosen["initRange"])?;
+    let size = chosen["contentLength"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
+    Some(VideoStream {
+        url: chosen["url"].as_str()?.to_owned(),
+        width: chosen["width"].as_u64()? as u32,
+        height: chosen["height"].as_u64()? as u32,
+        init_end,
+        index: range(&chosen["indexRange"])?,
+        size,
+        available_heights,
+    })
+}
+
+fn pick_video(formats: &[Value], max_height: u64) -> Option<VideoStream> {
+    pick_video_with_codecs(formats, max_height, crate::video::supports_av1(), crate::video::supports_vp9())
 }
 
 pub async fn video_stream(http: &reqwest::Client, video_id: &str, visitor_data: &str, max_height: u64) -> anyhow::Result<VideoStream> {
-    let resp = player(http, video_id, visitor_data).await?;
-    let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
-    pick_video(formats, max_height).ok_or_else(|| anyhow::anyhow!("no H.264 video in visionOS player response"))
+    let mut last_err = None;
+    for client in [&VISIONOS, &IOS_PRODUCER, &ANDROID_VR] {
+        match player_with(http, video_id, visitor_data, client).await {
+            Ok(resp) => {
+                let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
+                if let Some(stream) = pick_video(formats, max_height) {
+                    return Ok(stream);
+                }
+                last_err = Some(anyhow::anyhow!("no supported MP4 video in {} player response", client.name));
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no supported video stream available")))
 }
 
 pub async fn progressive_mp4(http: &reqwest::Client, video_id: &str, visitor_data: &str) -> anyhow::Result<(String, u64)> {
@@ -250,16 +313,19 @@ struct Client {
     id: &'static str,
     version: &'static str,
     ua: &'static str,
+    make: &'static str,
     model: &'static str,
     os: &'static str,
     os_version: &'static str,
 }
 
-const VISIONOS: Client = Client { name: "VISIONOS", id: "101", version: "1.02", ua: UA, model: "RealityDevice17,1", os: "visionOS", os_version: "26.5.23O471" };
+const VISIONOS: Client = Client { name: "VISIONOS", id: "101", version: "1.02", ua: UA, make: "Apple", model: "RealityDevice17,1", os: "visionOS", os_version: "26.5.23O471" };
 
 /// What plays Made for Kids songs, which visionOS says aren't available (#497): direct
 /// AAC files, with no PO token or cipher.
-const IOS_PRODUCER: Client = Client { name: "IOS_PRODUCER", id: "92", version: "0.147.945", ua: IOS_PRODUCER_UA, model: "iPhone16,2", os: "iPhone", os_version: "18.3.2.22D82" };
+const IOS_PRODUCER: Client = Client { name: "IOS_PRODUCER", id: "92", version: "0.147.945", ua: IOS_PRODUCER_UA, make: "Apple", model: "iPhone16,2", os: "iPhone", os_version: "18.3.2.22D82" };
+
+const ANDROID_VR: Client = Client { name: "ANDROID_VR", id: "28", version: "1.61.48", ua: ANDROID_VR_UA, make: "Oculus", model: "Quest 3", os: "Android", os_version: "12L" };
 
 async fn player(http: &reqwest::Client, video_id: &str, visitor_data: &str) -> anyhow::Result<Value> {
     player_with(http, video_id, visitor_data, &VISIONOS).await
@@ -270,7 +336,7 @@ async fn player_with(http: &reqwest::Client, video_id: &str, visitor_data: &str,
         "context": {"client": {
             "clientName": client.name,
             "clientVersion": client.version,
-            "deviceMake": "Apple",
+            "deviceMake": client.make,
             "deviceModel": client.model,
             "userAgent": client.ua,
             "osName": client.os,
@@ -352,19 +418,44 @@ mod tests {
     fn video_is_the_tallest_h264_within_the_limit() {
         let format = |itag: u64, mime: &str, height: u64| json!({"itag": itag, "mimeType": mime, "height": height, "width": height * 16 / 9, "url": format!("u{itag}"), "initRange": {"start": "0", "end": "740"}, "indexRange": {"start": "741", "end": "2000"}});
         let formats = [format(137, "video/mp4; codecs=\"avc1.640028\"", 1080), format(136, "video/mp4; codecs=\"avc1.4D401F\"", 720), format(135, "video/mp4; codecs=\"avc1.4D401E\"", 480), format(247, "video/webm; codecs=\"vp9\"", 720), format(398, "video/mp4; codecs=\"av01.0.05M.08\"", 720)];
-        let v = pick_video(&formats, 720).unwrap();
+        let v = pick_video_with_codecs(&formats, 720, false, false).unwrap();
         assert_eq!((v.url.as_str(), v.height, v.init_end, v.index), ("u136", 720, 740, (741, 2000)));
-        assert_eq!(pick_video(&formats, 480).unwrap().url, "u135");
-        assert_eq!(pick_video(&formats, 100), None);
-        assert_eq!(pick_video(&formats[3..], 1080), None);
+        assert_eq!(pick_video_with_codecs(&formats, 480, false, false).unwrap().url, "u135");
+        assert_eq!(pick_video_with_codecs(&formats, 100, false, false), None);
+        assert_eq!(pick_video_with_codecs(&formats[3..], 1080, false, false), None);
         // The 30 fps one of the same height, whichever comes first.
         let at = |itag: u64, fps: u64| {
             let mut f = format(itag, "video/mp4; codecs=\"avc1.4D401F\"", 720);
             f["fps"] = json!(fps);
             f
         };
-        assert_eq!(pick_video(&[at(298, 60), at(136, 30)], 720).unwrap().url, "u136");
-        assert_eq!(pick_video(&[at(136, 30), at(298, 60)], 720).unwrap().url, "u136");
+        assert_eq!(pick_video_with_codecs(&[at(298, 60), at(136, 30)], 720, false, false).unwrap().url, "u136");
+        assert_eq!(pick_video_with_codecs(&[at(136, 30), at(298, 60)], 720, false, false).unwrap().url, "u136");
+    }
+
+    #[test]
+    fn pick_video_supports_4k_8k_av1_and_lists_all_heights() {
+        let format = |itag: u64, mime: &str, height: u64| json!({"itag": itag, "mimeType": mime, "height": height, "width": height * 16 / 9, "url": format!("u{itag}"), "initRange": {"start": "0", "end": "740"}, "indexRange": {"start": "741", "end": "2000"}});
+        let formats = [
+            format(402, "video/mp4; codecs=\"av01.0.17M.08\"", 4320),
+            format(401, "video/mp4; codecs=\"av01.0.12M.08\"", 2160),
+            format(400, "video/mp4; codecs=\"av01.0.12M.08\"", 1440),
+            format(137, "video/mp4; codecs=\"avc1.640028\"", 1080),
+            format(398, "video/mp4; codecs=\"av01.0.05M.08\"", 720),
+            format(136, "video/mp4; codecs=\"avc1.4D401F\"", 720),
+        ];
+        let v4k = pick_video_with_codecs(&formats, 2160, true, false).unwrap();
+        assert_eq!(v4k.url, "u401");
+        assert_eq!(v4k.height, 2160);
+        assert_eq!(v4k.available_heights, vec![4320, 2160, 1440, 1080, 720]);
+
+        // Uncapped (0) picks highest available (8K 4320p)
+        let v8k = pick_video_with_codecs(&formats, 0, true, false).unwrap();
+        assert_eq!(v8k.height, 4320);
+
+        // At <=1080p, prefers H.264 over AV1 when both exist at 720p
+        let v720 = pick_video_with_codecs(&formats, 720, true, false).unwrap();
+        assert_eq!(v720.url, "u136");
     }
 
     #[test]

@@ -37,10 +37,10 @@ impl YtSearchFilter {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "Tümü",
-            Self::Videos => "Videolar",
-            Self::Channels => "Kanallar",
-            Self::Playlists => "Oynatma Listeleri",
+            Self::All => crate::tr!("yt-search-all"),
+            Self::Videos => crate::tr!("nav-videos"),
+            Self::Channels => crate::tr!("yt-channels"),
+            Self::Playlists => crate::tr!("nav-playlists"),
         }
     }
 
@@ -173,10 +173,10 @@ impl YtChannelTab {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Videos => "Videolar",
+            Self::Videos => crate::tr!("nav-videos"),
             Self::Shorts => "Shorts",
-            Self::Live => "Canlı",
-            Self::Playlists => "Oynatma Listeleri",
+            Self::Live => crate::tr!("yt-live"),
+            Self::Playlists => crate::tr!("nav-playlists"),
         }
     }
 
@@ -346,7 +346,7 @@ pub async fn home(api: &Api, params: Option<&str>, continuation: Option<&str>, p
 }
 
 pub async fn subscriptions(api: &Api, continuation: Option<&str>) -> anyhow::Result<YtFeedPage> {
-    anyhow::ensure!(api.account().is_some(), "Abonelikler için Google hesabınızla giriş yapın.");
+    anyhow::ensure!(api.account().is_some(), crate::tr!("yt-err-subs-sign-in"));
     if let Some(c) = continuation {
         let v = post(api, "browse", json!({ "continuation": c }), true).await?;
         return Ok(parse_feed(&v));
@@ -372,7 +372,7 @@ pub async fn subscriptions(api: &Api, continuation: Option<&str>) -> anyhow::Res
 }
 
 pub async fn history(api: &Api, continuation: Option<&str>) -> anyhow::Result<YtFeedPage> {
-    anyhow::ensure!(api.account().is_some(), "İzleme geçmişi için giriş yapın.");
+    anyhow::ensure!(api.account().is_some(), crate::tr!("yt-err-history-sign-in"));
     let body = match continuation {
         Some(c) => json!({ "continuation": c }),
         None => json!({ "browseId": "FEhistory" }),
@@ -396,7 +396,7 @@ pub async fn playlist_videos(api: &Api, browse_id: &str, continuation: Option<&s
 }
 
 pub async fn user_playlists(api: &Api) -> anyhow::Result<Vec<YtPlaylistItem>> {
-    anyhow::ensure!(api.account().is_some(), "Listeler için giriş yapın.");
+    anyhow::ensure!(api.account().is_some(), crate::tr!("yt-err-playlists-sign-in"));
     let v = post(api, "browse", json!({ "browseId": "FEplaylist_aggregation" }), true).await?;
     let mut playlists = Vec::new();
     let mut seen = HashSet::new();
@@ -503,6 +503,77 @@ pub async fn channel(api: &Api, channel_id: &str, tab: YtChannelTab, continuatio
         }
     }
     Ok(page)
+}
+
+fn valid_channel_id(s: &str) -> bool {
+    s.starts_with("UC") && s.len() >= 18 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub(crate) fn parse_my_channel_id(v: &Value) -> Option<String> {
+    fn walk(v: &Value, exact: &mut Option<String>, fallback: &mut Option<String>) {
+        match v {
+            Value::Object(m) => {
+                if let Some(icon) = m.get("icon").and_then(|i| i["iconType"].as_str())
+                    && matches!(icon, "ACCOUNT_BOX" | "ACCOUNT_CIRCLE" | "YOUR_VIDEOS")
+                    && let Some(id) = m
+                        .get("navigationEndpoint")
+                        .and_then(|n| n["browseEndpoint"]["browseId"].as_str())
+                        .filter(|s| valid_channel_id(s))
+                {
+                    *exact = Some(id.to_owned());
+                    return;
+                }
+                if fallback.is_none()
+                    && let Some(id) = m
+                        .get("browseEndpoint")
+                        .and_then(|b| b["browseId"].as_str())
+                        .filter(|s| valid_channel_id(s))
+                {
+                    *fallback = Some(id.to_owned());
+                }
+                for (k, x) in m {
+                    // Never mistake a subscription guide entry for the user's own channel.
+                    if k == "guideSubscriptionsSectionRenderer" {
+                        continue;
+                    }
+                    walk(x, exact, fallback);
+                    if exact.is_some() {
+                        return;
+                    }
+                }
+            }
+            Value::Array(a) => {
+                for x in a {
+                    walk(x, exact, fallback);
+                    if exact.is_some() {
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut exact = None;
+    let mut fallback = None;
+    walk(v, &mut exact, &mut fallback);
+    exact.or(fallback)
+}
+
+pub async fn my_channel_id(api: &Api) -> anyhow::Result<Option<String>> {
+    if api.account().is_none() {
+        return Ok(None);
+    }
+    if let Ok(v) = post(api, "account/account_menu", json!({}), true).await
+        && let Some(id) = parse_my_channel_id(&v)
+    {
+        return Ok(Some(id));
+    }
+    if let Ok(v) = post(api, "guide", json!({}), true).await
+        && let Some(id) = parse_my_channel_id(&v)
+    {
+        return Ok(Some(id));
+    }
+    Ok(None)
 }
 
 async fn get_signed_in(api: &Api, url: &str, referer: &str, query: &[(&str, &str)]) -> anyhow::Result<()> {
@@ -620,7 +691,7 @@ pub async fn watch_next(api: &Api, video_id: &str) -> anyhow::Result<YtWatchData
 }
 
 pub async fn add_to_watch_later(api: &Api, video_id: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(api.account().is_some(), "Daha Sonra İzle için Google hesabınızla giriş yapın.");
+    anyhow::ensure!(api.account().is_some(), crate::tr!("yt-watch-later-sign-in"));
     post(
         api,
         "browse/edit_playlist",
@@ -1430,7 +1501,7 @@ pub(crate) fn parse_reel_sequence_page(v: &Value) -> YtShortsPage {
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|s| format!("{s} görüntüleme"));
+                .map(|s| crate::tr!("yt-views-count", count = s));
             shorts.push(YtVideo {
                 id: id.to_owned(),
                 title,
@@ -1469,7 +1540,7 @@ pub async fn shorts_more(api: &Api, seed_video_id: &str, continuation: Option<&s
                 Err(e) => return Err(e),
             };
             find_continuation_token(&riw)
-                .ok_or_else(|| anyhow::anyhow!("Shorts continuation token bulunamadı"))?
+                .ok_or_else(|| anyhow::anyhow!(crate::tr!("yt-err-shorts-token")))?
         }
     };
 
@@ -2358,5 +2429,34 @@ mod tests {
         assert_eq!(ch.videos[0].channel_id.as_deref(), Some("UC1234567890123456789012"));
         assert_eq!(ch.videos[0].views.as_deref(), Some("142 Mn görüntüleme"));
         assert_eq!(ch.videos[0].published.as_deref(), Some("2 hafta önce"));
+    }
+
+    #[test]
+    fn parse_my_channel_id_from_account_menu() {
+        let menu = json!({
+            "actions": [{
+                "openPopupAction": {
+                    "popup": {
+                        "multiPageMenuRenderer": {
+                            "sections": [{
+                                "multiPageMenuSectionRenderer": {
+                                    "items": [
+                                        {
+                                            "compactLinkRenderer": {
+                                                "icon": { "iconType": "ACCOUNT_BOX" },
+                                                "navigationEndpoint": {
+                                                    "browseEndpoint": { "browseId": "UCMyChannel1234567890" }
+                                                }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }]
+        });
+        assert_eq!(parse_my_channel_id(&menu).as_deref(), Some("UCMyChannel1234567890"));
     }
 }

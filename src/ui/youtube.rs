@@ -50,10 +50,10 @@ impl YtCcColor {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::White => "Beyaz",
-            Self::Yellow => "Sarı",
-            Self::Cyan => "Camgöbeği",
-            Self::Green => "Yeşil",
+            Self::White => crate::tr!("yt-cc-color-white"),
+            Self::Yellow => crate::tr!("yt-cc-color-yellow"),
+            Self::Cyan => crate::tr!("yt-cc-color-cyan"),
+            Self::Green => crate::tr!("yt-cc-color-green"),
         }
     }
 
@@ -97,8 +97,12 @@ pub struct YtState {
     pub channel: Option<YtChannelPage>,
     pub channel_loading: bool,
     pub channel_error: Option<String>,
+    pub my_channel_id: Option<String>,
+    pub open_my_channel_pending: bool,
 
     pub watch_id: String,
+    pub available_qualities: Vec<u32>,
+    pub video_failed_id: Option<String>,
     pub watch: Option<YtWatchData>,
     pub watch_loading: bool,
     pub watch_error: Option<String>,
@@ -167,7 +171,11 @@ impl Default for YtState {
             channel: None,
             channel_loading: false,
             channel_error: None,
+            my_channel_id: None,
+            open_my_channel_pending: false,
             watch_id: String::new(),
+            available_qualities: Vec::new(),
+            video_failed_id: None,
             watch: None,
             watch_loading: false,
             watch_error: None,
@@ -277,7 +285,7 @@ pub(super) fn request_ai_captions(app: &mut App, video_id: &str) {
     }
     app.yt_state.cc_enabled = true;
     app.yt_state.cc_loading = true;
-    app.yt_state.cc_ai_status = Some("AI Türkçe altyazı hazırlanıyor...".to_owned());
+    app.yt_state.cc_ai_status = Some(crate::tr!("yt-cc-ai-preparing").to_owned());
     app.backend.request(Req::YtGenerateAiCaptions {
         video_id: video_id.to_owned(),
         start_secs: app.current_at().as_secs() as u32,
@@ -359,7 +367,7 @@ fn select_caption_track(app: &mut App, track: &YtCaptionTrack, tlang: Option<Str
 pub(super) fn toggle_cc(app: &mut App) {
     if app.yt_state.cc_enabled {
         app.yt_state.cc_enabled = false;
-        app.toast("Altyazılar kapalı");
+        app.toast(crate::tr!("yt-captions-off"));
         return;
     }
     if let Some(vid) = app.current_id().map(str::to_owned) {
@@ -372,13 +380,13 @@ pub(super) fn toggle_cc(app: &mut App) {
         if !app.yt_state.cc_video_id.is_empty() {
             app.backend.request(Req::YtCaptions { video_id: app.yt_state.cc_video_id.clone() });
         }
-        app.toast("Altyazılar açık");
+        app.toast(crate::tr!("yt-captions-on"));
         return;
     }
     if app.yt_state.cc_cues.is_empty() {
         activate_preferred_caption(app);
     }
-    app.toast("Altyazılar açık");
+    app.toast(crate::tr!("yt-captions-on"));
 }
 
 /// Start playing a YouTube video in native Watch view with Video ON.
@@ -455,7 +463,7 @@ pub(super) fn shorts_step(app: &mut App, delta: isize) {
                     continuation: app.yt_state.shorts_continuation.clone(),
                 });
             }
-            app.toast("Yeni Shorts yükleniyor…");
+            app.toast(crate::tr!("yt-shorts-loading-more"));
         }
         return;
     }
@@ -493,9 +501,9 @@ fn copy_yt_url(app: &mut App, ui: &Ui, video_id: &str, at_secs: Option<u32>) {
     let url = yt_video_url(video_id, at_secs);
     ui.ctx().copy_text(url);
     app.toast(if at_secs.is_some() {
-        "Geçerli zamandaki bağlantı kopyalandı"
+        crate::tr!("yt-video-url-time-copied")
     } else {
-        "Video bağlantısı kopyalandı"
+        crate::tr!("yt-video-url-copied")
     });
 }
 
@@ -505,7 +513,7 @@ fn open_yt_url(ui: &Ui, video_id: &str, at_secs: Option<u32>) {
 
 fn request_watch_later(app: &mut App, video_id: &str) {
     if !app.logged_in {
-        app.toast("Daha Sonra İzle için Google hesabınla giriş yap");
+        app.toast(crate::tr!("yt-watch-later-sign-in"));
         return;
     }
     app.backend.request(Req::YtWatchLaterAdd { video_id: video_id.to_owned() });
@@ -646,7 +654,7 @@ pub(super) fn cc_menu_button(app: &mut App, ui: &mut Ui, _pop_id: egui::Id) -> b
     } else {
         Color32::from_rgba_unmultiplied(255, 255, 255, 28)
     };
-    let tip = if active { "Altyazılar Açık (C)" } else { "Altyazılar Kapalı (C)" };
+    let tip = if active { crate::tr!("yt-captions-on-shortcut") } else { crate::tr!("yt-captions-off-shortcut") };
     let resp = ui
         .add(
             egui::Button::new(RichText::new("CC").font(theme::bold(11.5)).color(Color32::WHITE))
@@ -665,7 +673,7 @@ pub(super) fn cc_menu_button(app: &mut App, ui: &mut Ui, _pop_id: egui::Id) -> b
             widgets::menu_body(ui, 260.0);
 
             let cc_on = app.yt_state.cc_enabled;
-            if widgets::menu_choice(ui, if cc_on { "Altyazılar Açık (C)" } else { "Altyazıyı Aç (C)" }, cc_on) {
+            if widgets::menu_choice(ui, if cc_on { crate::tr!("yt-captions-on-shortcut") } else { crate::tr!("yt-captions-enable-shortcut") }, cc_on) {
                 toggle_cc(app);
             }
 
@@ -678,7 +686,7 @@ pub(super) fn cc_menu_button(app: &mut App, ui: &mut Ui, _pop_id: egui::Id) -> b
                 });
                 ui.add_space(4.0);
             }
-            if widgets::menu_action(ui, Some(icon::SPARKLES), "AI ile Türkçe Altyazı Oluştur (Whisper)") {
+            if widgets::menu_action(ui, Some(icon::SPARKLES), crate::tr!("yt-cc-ai-generate")) {
                 let vid = app.yt_state.cc_video_id.clone();
                 if !vid.is_empty() {
                     request_ai_captions(app, &vid);
@@ -689,22 +697,22 @@ pub(super) fn cc_menu_button(app: &mut App, ui: &mut Ui, _pop_id: egui::Id) -> b
                 ui.add_space(2.0);
                 ui.label(
                     RichText::new(if app.yt_state.cc_active_vss.as_deref() == Some("ai-tr") {
-                        "AI Türkçe altyazı aktif"
+                        crate::tr!("yt-cc-ai-active")
                     } else if app.yt_state.cc_loading {
-                        "Altyazılar hazırlanıyor…"
+                        crate::tr!("yt-cc-preparing")
                     } else {
-                        "YouTube altyazısı yok — AI oluşturulabilir"
+                        crate::tr!("yt-cc-none-ai-hint")
                     })
                     .font(theme::regular(12.0))
                     .color(theme::text_dim()),
                 );
             } else {
-                ui.label(RichText::new("Altyazı Dili").font(theme::semibold(11.5)).color(theme::text_dim()));
+                ui.label(RichText::new(crate::tr!("yt-cc-language")).font(theme::semibold(11.5)).color(theme::text_dim()));
                 ui.add_space(2.0);
                 egui::ScrollArea::vertical().max_height(150.0).id_salt("cc-tracks-scroll").show(ui, |ui| {
                     for tr in &tracks {
                         let lbl = if tr.is_auto {
-                            format!("{} (Otomatik)", tr.name)
+                            crate::tr!("yt-cc-auto-suffix", name = tr.name.as_str())
                         } else {
                             tr.name.clone()
                         };
@@ -725,7 +733,7 @@ pub(super) fn cc_menu_button(app: &mut App, ui: &mut Ui, _pop_id: egui::Id) -> b
                     .cloned();
                 if let Some(bt) = base_track.filter(|t| t.is_translatable) && !app.yt_state.cc_translation_langs.is_empty() {
                     widgets::menu_divider(ui);
-                    ui.label(RichText::new("Otomatik Çevir").font(theme::semibold(11.5)).color(theme::text_dim()));
+                    ui.label(RichText::new(crate::tr!("yt-cc-auto-translate")).font(theme::semibold(11.5)).color(theme::text_dim()));
                     ui.add_space(2.0);
                     let mut langs = app.yt_state.cc_translation_langs.clone();
                     langs.sort_by_key(|l| match l.code.as_str() {
@@ -747,10 +755,10 @@ pub(super) fn cc_menu_button(app: &mut App, ui: &mut Ui, _pop_id: egui::Id) -> b
             }
 
             widgets::menu_divider(ui);
-            ui.label(RichText::new("Altyazı Stili").font(theme::semibold(11.5)).color(theme::text_dim()));
+            ui.label(RichText::new(crate::tr!("yt-cc-style")).font(theme::semibold(11.5)).color(theme::text_dim()));
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Boyut:").font(theme::regular(11.5)).color(theme::text_dim()));
+                ui.label(RichText::new(crate::tr!("yt-cc-size")).font(theme::regular(11.5)).color(theme::text_dim()));
                 for (sc, lbl) in [(0.75_f32, "75%"), (1.0, "100%"), (1.25, "125%"), (1.5, "150%")] {
                     let on = (app.yt_state.cc_font_scale - sc).abs() < 0.05;
                     if ui.selectable_label(on, RichText::new(lbl).font(theme::regular(11.5))).clicked() {
@@ -759,8 +767,8 @@ pub(super) fn cc_menu_button(app: &mut App, ui: &mut Ui, _pop_id: egui::Id) -> b
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Arka Plan:").font(theme::regular(11.5)).color(theme::text_dim()));
-                for (op, lbl) in [(0.0_f32, "Şeffaf"), (0.4, "%40"), (0.72, "%72"), (0.95, "%95")] {
+                ui.label(RichText::new(crate::tr!("yt-cc-background")).font(theme::regular(11.5)).color(theme::text_dim()));
+                for (op, lbl) in [(0.0_f32, crate::tr!("yt-cc-transparent")), (0.4, "%40"), (0.72, "%72"), (0.95, "%95")] {
                     let on = (app.yt_state.cc_bg_opacity - op).abs() < 0.08;
                     if ui.selectable_label(on, RichText::new(lbl).font(theme::regular(11.5))).clicked() {
                         app.yt_state.cc_bg_opacity = op;
@@ -768,7 +776,7 @@ pub(super) fn cc_menu_button(app: &mut App, ui: &mut Ui, _pop_id: egui::Id) -> b
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Renk:").font(theme::regular(11.5)).color(theme::text_dim()));
+                ui.label(RichText::new(crate::tr!("yt-cc-color")).font(theme::regular(11.5)).color(theme::text_dim()));
                 for col in YtCcColor::ALL {
                     let on = app.yt_state.cc_text_color == col;
                     if ui.selectable_label(on, RichText::new(col.label()).font(theme::regular(11.5)).color(col.color32())).clicked() {
@@ -857,7 +865,7 @@ pub(super) fn handle_watch_shortcuts(app: &mut App, ui: &Ui) {
             .unwrap_or(3);
         let next_idx = if speed_up { (idx + 1).min(YT_SPEEDS.len() - 1) } else { idx.saturating_sub(1) };
         app.speed = YT_SPEEDS[next_idx];
-        app.toast(format!("Hız: {}x", app.speed));
+        app.toast(crate::tr!("yt-speed-toast", speed = app.speed));
     }
 }
 
@@ -865,9 +873,9 @@ pub(super) fn handle_watch_shortcuts(app: &mut App, ui: &Ui) {
 
 pub(super) fn home(app: &mut App, ui: &mut Ui, _now: f64) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("ErlikTube Ana Sayfa").font(theme::bold(24.0)).color(theme::text()));
+        ui.label(RichText::new(crate::tr!("yt-home-title")).font(theme::bold(24.0)).color(theme::text()));
         ui.add_space(12.0);
-        if widgets::pill(ui, "Yenile", None, false).clicked() {
+        if widgets::pill(ui, crate::tr!("nav-refresh"), None, false).clicked() {
             let prev_ids: Vec<String> = app
                 .yt_state
                 .home
@@ -885,7 +893,7 @@ pub(super) fn home(app: &mut App, ui: &mut Ui, _now: f64) {
         if app.yt_state.home_loading && app.yt_state.home.is_some() {
             ui.add_space(8.0);
             ui.spinner();
-            ui.label(RichText::new("Yenileniyor…").font(theme::regular(12.5)).color(theme::text_dim()));
+            ui.label(RichText::new(crate::tr!("yt-refreshing")).font(theme::regular(12.5)).color(theme::text_dim()));
         }
     });
     ui.add_space(10.0);
@@ -920,7 +928,7 @@ pub(super) fn home(app: &mut App, ui: &mut Ui, _now: f64) {
             }
 
             if feed.videos.is_empty() && feed.shorts.is_empty() {
-                widgets::note(ui, "Gösterilecek video bulunamadı.", theme::regular(14.0), theme::text_dim());
+                widgets::note(ui, crate::tr!("yt-no-videos"), theme::regular(14.0), theme::text_dim());
                 return;
             }
 
@@ -948,16 +956,16 @@ pub(super) fn home(app: &mut App, ui: &mut Ui, _now: f64) {
                 }
             }
         }
-        None if app.yt_state.home_loading => loading_note(ui, "YouTube ana akışı yükleniyor…"),
-        None => loading_note(ui, "YouTube ana akışı hazırlanıyor…"),
+        None if app.yt_state.home_loading => loading_note(ui, crate::tr!("yt-home-loading")),
+        None => loading_note(ui, crate::tr!("yt-home-preparing")),
     }
 }
 
 pub(super) fn subscriptions(app: &mut App, ui: &mut Ui, _now: f64) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Abonelikler").font(theme::bold(24.0)).color(theme::text()));
+        ui.label(RichText::new(crate::tr!("yt-nav-subscriptions")).font(theme::bold(24.0)).color(theme::text()));
         ui.add_space(12.0);
-        if app.logged_in && widgets::pill(ui, "Yenile", None, false).clicked() {
+        if app.logged_in && widgets::pill(ui, crate::tr!("nav-refresh"), None, false).clicked() {
             app.yt_state.subs_loading = true;
             app.yt_state.subs_error = None;
             app.backend.request(Req::YtSubscriptions { continuation: None });
@@ -966,7 +974,7 @@ pub(super) fn subscriptions(app: &mut App, ui: &mut Ui, _now: f64) {
     ui.add_space(12.0);
 
     if !app.logged_in {
-        sign_in_prompt(app, ui, "Abone olduğun kanalların son videolarını görmek için Google hesabınla giriş yap.");
+        sign_in_prompt(app, ui, crate::tr!("yt-subs-sign-in"));
         return;
     }
     if let Some(err) = &app.yt_state.subs_error {
@@ -981,7 +989,7 @@ pub(super) fn subscriptions(app: &mut App, ui: &mut Ui, _now: f64) {
             }
             if !f.videos.is_empty() {
                 if !f.channels.is_empty() {
-                    ui.label(RichText::new("Son Videolar").font(theme::bold(17.0)).color(theme::text()));
+                    ui.label(RichText::new(crate::tr!("yt-latest-videos")).font(theme::bold(17.0)).color(theme::text()));
                     ui.add_space(8.0);
                 }
                 video_grid(app, ui, &f.videos);
@@ -998,8 +1006,8 @@ pub(super) fn subscriptions(app: &mut App, ui: &mut Ui, _now: f64) {
                 }
             }
         }
-        Some(_) => { widgets::note(ui, "Abonelik akışında video bulunamadı.", theme::regular(14.0), theme::text_dim()); }
-        None => loading_note(ui, "Abonelikler yükleniyor…"),
+        Some(_) => { widgets::note(ui, crate::tr!("yt-subs-no-videos"), theme::regular(14.0), theme::text_dim()); }
+        None => loading_note(ui, crate::tr!("yt-subs-loading")),
     }
 }
 
@@ -1012,10 +1020,10 @@ fn subscribed_channels_bar(app: &mut App, ui: &mut Ui, channels: &[YtChannelItem
         .show(ui, |ui| {
             ui.set_width(ui.available_width().max(180.0));
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("Abone Olunan Kanallar ({})", channels.len())).font(theme::bold(16.5)).color(theme::text()));
+                ui.label(RichText::new(crate::tr!("yt-subs-channels-count", count = channels.len())).font(theme::bold(16.5)).color(theme::text()));
                 if channels.len() > 8 {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if widgets::chip(ui, if expanded { "Daralt" } else { "Tümünü Göster" }, expanded).clicked() {
+                        if widgets::chip(ui, if expanded { crate::tr!("yt-collapse") } else { crate::tr!("nav-show-all") }, expanded).clicked() {
                             app.yt_state.subs_channels_expanded = !expanded;
                         }
                     });
@@ -1061,14 +1069,14 @@ fn subscribed_channels_bar(app: &mut App, ui: &mut Ui, channels: &[YtChannelItem
 }
 
 pub(super) fn library(app: &mut App, ui: &mut Ui, kind: YtLibKind, _now: f64) {
-    ui.label(RichText::new("ErlikTube Kitaplığı").font(theme::bold(24.0)).color(theme::text()));
+    ui.label(RichText::new(crate::tr!("yt-library-title")).font(theme::bold(24.0)).color(theme::text()));
     ui.add_space(10.0);
 
     let tabs = [
-        (YtLibKind::History, "Geçmiş"),
-        (YtLibKind::WatchLater, "Daha Sonra İzle"),
-        (YtLibKind::Liked, "Beğenilen Videolar"),
-        (YtLibKind::Playlists, "Oynatma Listeleri"),
+        (YtLibKind::History, crate::tr!("nav-history")),
+        (YtLibKind::WatchLater, crate::tr!("yt-nav-watch-later")),
+        (YtLibKind::Liked, crate::tr!("yt-library-liked-videos")),
+        (YtLibKind::Playlists, crate::tr!("nav-playlists")),
     ];
     ui.horizontal_wrapped(|ui| {
         for (k, label) in tabs {
@@ -1076,7 +1084,7 @@ pub(super) fn library(app: &mut App, ui: &mut Ui, kind: YtLibKind, _now: f64) {
                 app.actions.push(Action::Go(Page::YtLibrary(k)));
             }
         }
-        if app.logged_in && widgets::chip(ui, "Yenile", false).clicked() {
+        if app.logged_in && widgets::chip(ui, crate::tr!("nav-refresh"), false).clicked() {
             app.yt_state.lib_loading = true;
             app.yt_state.lib_error = None;
             app.backend.request(Req::YtLibrary { kind, continuation: None });
@@ -1085,7 +1093,7 @@ pub(super) fn library(app: &mut App, ui: &mut Ui, kind: YtLibKind, _now: f64) {
     ui.add_space(12.0);
 
     if !app.logged_in {
-        sign_in_prompt(app, ui, "Geçmiş, Daha Sonra İzle ve Beğenilen Videolar için Google hesabınla giriş yap.");
+        sign_in_prompt(app, ui, crate::tr!("yt-library-sign-in"));
         return;
     }
     if let Some(err) = &app.yt_state.lib_error {
@@ -1096,8 +1104,8 @@ pub(super) fn library(app: &mut App, ui: &mut Ui, kind: YtLibKind, _now: f64) {
         let lists = app.yt_state.lib_playlists.clone();
         match lists {
             Some(items) if !items.is_empty() => playlist_grid(app, ui, &items),
-            Some(_) => { widgets::note(ui, "Kayıtlı YouTube oynatma listesi bulunamadı.", theme::regular(14.0), theme::text_dim()); }
-            None => loading_note(ui, "Oynatma listeleri yükleniyor…"),
+            Some(_) => { widgets::note(ui, crate::tr!("yt-library-no-playlists"), theme::regular(14.0), theme::text_dim()); }
+            None => loading_note(ui, crate::tr!("yt-playlists-loading")),
         }
         return;
     }
@@ -1114,13 +1122,13 @@ pub(super) fn library(app: &mut App, ui: &mut Ui, kind: YtLibKind, _now: f64) {
                 }
             }
         }
-        Some(_) => { widgets::note(ui, "Bu bölümde video bulunamadı.", theme::regular(14.0), theme::text_dim()); }
-        None => loading_note(ui, "Kitaplık yükleniyor…"),
+        Some(_) => { widgets::note(ui, crate::tr!("yt-library-section-empty"), theme::regular(14.0), theme::text_dim()); }
+        None => loading_note(ui, crate::tr!("yt-library-loading")),
     }
 }
 
 pub(super) fn search(app: &mut App, ui: &mut Ui, query: &str, _now: f64) {
-    ui.label(RichText::new(format!("Arama: {query}")).font(theme::bold(22.0)).color(theme::text()));
+    ui.label(RichText::new(crate::tr!("yt-search-title", query = query)).font(theme::bold(22.0)).color(theme::text()));
     ui.add_space(8.0);
 
     let current_filter = app.yt_state.search_filter;
@@ -1149,7 +1157,7 @@ pub(super) fn search(app: &mut App, ui: &mut Ui, query: &str, _now: f64) {
     match results {
         Some(res) => {
             if !res.channels.is_empty() {
-                ui.label(RichText::new("Kanallar").font(theme::semibold(16.0)).color(theme::text()));
+                ui.label(RichText::new(crate::tr!("yt-channels")).font(theme::semibold(16.0)).color(theme::text()));
                 ui.add_space(6.0);
                 for ch in &res.channels {
                     channel_row(app, ui, ch);
@@ -1158,17 +1166,17 @@ pub(super) fn search(app: &mut App, ui: &mut Ui, query: &str, _now: f64) {
                 ui.add_space(12.0);
             }
             if !res.playlists.is_empty() {
-                ui.label(RichText::new("Oynatma Listeleri").font(theme::semibold(16.0)).color(theme::text()));
+                ui.label(RichText::new(crate::tr!("nav-playlists")).font(theme::semibold(16.0)).color(theme::text()));
                 ui.add_space(6.0);
                 playlist_grid(app, ui, &res.playlists);
                 ui.add_space(12.0);
             }
             if !res.videos.is_empty() {
-                ui.label(RichText::new("Videolar").font(theme::semibold(16.0)).color(theme::text()));
+                ui.label(RichText::new(crate::tr!("nav-videos")).font(theme::semibold(16.0)).color(theme::text()));
                 ui.add_space(6.0);
                 video_grid(app, ui, &res.videos);
             } else if res.channels.is_empty() && res.playlists.is_empty() {
-                widgets::note(ui, "Sonuç bulunamadı.", theme::regular(14.0), theme::text_dim());
+                widgets::note(ui, crate::tr!("nav-no-results"), theme::regular(14.0), theme::text_dim());
             }
             if let Some(cont) = res.continuation {
                 ui.add_space(12.0);
@@ -1182,7 +1190,7 @@ pub(super) fn search(app: &mut App, ui: &mut Ui, query: &str, _now: f64) {
                 }
             }
         }
-        None => loading_note(ui, "YouTube'da aranıyor…"),
+        None => loading_note(ui, crate::tr!("yt-searching")),
     }
 }
 
@@ -1221,13 +1229,34 @@ pub(super) fn channel(app: &mut App, ui: &mut Ui, id: &str, _now: f64) {
                     }
                 });
                 ui.add_space(16.0);
-                let subscribed = ch.subscribed.unwrap_or(false);
-                let busy = app.subscriptions.busy();
-                ui.add_enabled_ui(!busy, |ui| {
-                    if widgets::pill(ui, if subscribed { "Abone Olundu" } else { "Abone Ol" }, None, !subscribed).clicked() {
-                        app.actions.push(Action::YtSubscribe { channel_id: id.to_owned(), on: !subscribed });
+                let is_own = app.yt_state.my_channel_id.as_deref() == Some(ch.id.as_str());
+                if is_own {
+                    if app.logged_in && app.channels.is_none() && app.channels_asked.is_none() {
+                        app.channels_asked = Some(_now);
+                        app.backend.request(Req::Channels);
                     }
-                });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                        super::pages::channel_picker(app, ui);
+                        if widgets::pill(ui, crate::tr!("yt-studio-open"), Some(icon::LINK), true).clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(format!("https://studio.youtube.com/channel/{}", ch.id)));
+                        }
+                        if widgets::pill(ui, crate::tr!("yt-manage-videos"), None, false).clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(format!("https://studio.youtube.com/channel/{}/videos/upload", ch.id)));
+                        }
+                        if widgets::pill(ui, crate::tr!("yt-customize-channel"), None, false).clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(format!("https://studio.youtube.com/channel/{}/editing/images", ch.id)));
+                        }
+                    });
+                } else {
+                    let subscribed = ch.subscribed.unwrap_or(false);
+                    let busy = app.subscriptions.busy();
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if widgets::pill(ui, if subscribed { crate::tr!("ui-subscribed") } else { crate::tr!("ui-subscribe") }, None, !subscribed).clicked() {
+                            app.actions.push(Action::YtSubscribe { channel_id: id.to_owned(), on: !subscribed });
+                        }
+                    });
+                }
             });
             if let Some(desc) = ch.description.as_deref().filter(|d| !d.trim().is_empty()) {
                 ui.add_space(6.0);
@@ -1252,7 +1281,7 @@ pub(super) fn channel(app: &mut App, ui: &mut Ui, id: &str, _now: f64) {
             ui.add_space(12.0);
 
             if app.yt_state.channel_loading && ch.tab != current_tab {
-                loading_note(ui, "Sekme yükleniyor…");
+                loading_note(ui, crate::tr!("yt-tab-loading"));
                 return;
             }
             if current_tab == YtChannelTab::Playlists {
@@ -1261,17 +1290,17 @@ pub(super) fn channel(app: &mut App, ui: &mut Ui, id: &str, _now: f64) {
                 } else if !ch.videos.is_empty() {
                     video_grid(app, ui, &ch.videos);
                 } else {
-                    widgets::note(ui, "Bu kanalda oynatma listesi bulunamadı.", theme::regular(14.0), theme::text_dim());
+                    widgets::note(ui, crate::tr!("yt-channel-no-playlists"), theme::regular(14.0), theme::text_dim());
                 }
             } else if current_tab == YtChannelTab::Shorts {
                 let items = if !ch.shorts.is_empty() { &ch.shorts } else { &ch.videos };
                 if items.is_empty() {
-                    widgets::note(ui, "Bu kanalda Shorts bulunamadı.", theme::regular(14.0), theme::text_dim());
+                    widgets::note(ui, crate::tr!("yt-channel-no-shorts"), theme::regular(14.0), theme::text_dim());
                 } else {
                     shorts_grid(app, ui, items);
                 }
             } else if ch.videos.is_empty() {
-                widgets::note(ui, "Bu sekmede içerik bulunamadı.", theme::regular(14.0), theme::text_dim());
+                widgets::note(ui, crate::tr!("yt-channel-no-content"), theme::regular(14.0), theme::text_dim());
             } else {
                 video_grid(app, ui, &ch.videos);
             }
@@ -1287,7 +1316,7 @@ pub(super) fn channel(app: &mut App, ui: &mut Ui, id: &str, _now: f64) {
                 }
             }
         }
-        None => loading_note(ui, "Kanal yükleniyor…"),
+        None => loading_note(ui, crate::tr!("yt-channel-loading")),
     }
 }
 
@@ -1425,14 +1454,14 @@ fn watch_player(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatchD
         ui.painter().text(
             stage_rect.center() - vec2(0.0, 12.0),
             Align2::CENTER_CENTER,
-            "Pop-Out PiP penceresinde oynatılıyor",
+            crate::tr!("yt-pip-playing"),
             theme::semibold(15.0),
             Color32::WHITE,
         );
         ui.painter().text(
             stage_rect.center() + vec2(0.0, 12.0),
             Align2::CENTER_CENTER,
-            "Buraya döndürmek için videoya tıkla",
+            crate::tr!("yt-pip-return-click"),
             theme::regular(12.0),
             Color32::from_rgba_unmultiplied(255, 255, 255, 195),
         );
@@ -1450,17 +1479,39 @@ fn watch_player(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatchD
             let fallback_url = format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg");
             paint_thumb_16_9(ui, stage_rect, &fallback_url, 12.0);
             ui.painter().rect_filled(stage_rect, CornerRadius::same(12), theme::shade(0.35));
-            let loading = app.video.as_ref().is_some_and(|(id, p)| id == &track.id && p.as_ref().is_none_or(|pl| !pl.failed()));
-            if loading {
+            let failed = app.yt_state.video_failed_id.as_deref() == Some(track.id.as_str())
+                || app.video.as_ref().is_some_and(|(id, p)| id == &track.id && p.as_ref().is_some_and(|pl| pl.failed()));
+            if failed {
                 ui.painter().text(
-                    stage_rect.center() + vec2(0.0, 32.0),
+                    stage_rect.center() + vec2(0.0, 28.0),
                     Align2::CENTER_CENTER,
-                    "Video akışı hazırlanıyor…",
+                    crate::tr!("yt-stream-failed"),
                     theme::regular(13.0),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+                    Color32::from_rgba_unmultiplied(255, 190, 190, 235),
                 );
+                let retry_r = Rect::from_center_size(stage_rect.center() + vec2(0.0, 56.0), vec2(124.0, 28.0));
+                let r_resp = ui.interact(retry_r, ui.scope_id().with(("yt-retry-v", video_id)), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                ui.painter().rect_filled(retry_r, CornerRadius::same(14), Color32::from_rgba_unmultiplied(255, 255, 255, if r_resp.hovered() { 55 } else { 32 }));
+                ui.painter().text(retry_r.center(), Align2::CENTER_CENTER, crate::tr!("yt-retry"), theme::semibold(12.0), Color32::WHITE);
+                if r_resp.clicked() {
+                    app.yt_state.video_failed_id = None;
+                    app.video = Some((track.id.clone(), None));
+                    app.backend.request(Req::VideoStream { video_id: track.id.clone(), max_height: app.video_quality });
+                }
+            } else {
+                let loading = app.video.as_ref().is_some_and(|(id, p)| id == &track.id && p.as_ref().is_none_or(|pl| !pl.failed()));
+                if loading {
+                    ui.painter().text(
+                        stage_rect.center() + vec2(0.0, 32.0),
+                        Align2::CENTER_CENTER,
+                        crate::tr!("yt-stream-preparing"),
+                        theme::regular(13.0),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+                    );
+                }
+                widgets::icon_at(ui, stage_rect.center(), icon::PLAY, 38.0, Color32::from_rgba_unmultiplied(255, 255, 255, 210));
             }
-            widgets::icon_at(ui, stage_rect.center(), icon::PLAY, 38.0, Color32::from_rgba_unmultiplied(255, 255, 255, 210));
         }
     } else {
         let fallback_url = format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg");
@@ -1469,7 +1520,7 @@ fn watch_player(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatchD
         ui.painter().text(
             stage_rect.center(),
             Align2::CENTER_CENTER,
-            "Sadece Ses Modu",
+            crate::tr!("yt-audio-only-mode"),
             theme::semibold(16.0),
             Color32::WHITE,
         );
@@ -1519,28 +1570,28 @@ fn watch_player(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatchD
     widgets::context_popup(&stage_resp).show(|ui| {
         widgets::menu_body(ui, 260.0);
         let loop_on = app.queue.repeat == Repeat::One;
-        if widgets::menu_choice(ui, "Döngü", loop_on) {
+        if widgets::menu_choice(ui, crate::tr!("yt-loop"), loop_on) {
             app.queue.repeat = if loop_on { Repeat::Off } else { Repeat::One };
         }
         widgets::menu_divider(ui);
-        if widgets::menu_action(ui, Some(icon::COPY), "Video bağlantısını kopyala") {
+        if widgets::menu_action(ui, Some(icon::COPY), crate::tr!("yt-copy-video-url")) {
             copy_yt_url(app, ui, video_id, None);
         }
         let secs = app.current_at().as_secs() as u32;
-        if widgets::menu_action(ui, Some(icon::COPY), "Geçerli zamandaki video bağlantısını kopyala") {
+        if widgets::menu_action(ui, Some(icon::COPY), crate::tr!("yt-copy-video-url-at-time")) {
             copy_yt_url(app, ui, video_id, Some(secs));
         }
-        if widgets::menu_action(ui, Some(icon::LINK), "Tarayıcıda aç") {
+        if widgets::menu_action(ui, Some(icon::LINK), crate::tr!("yt-open-in-browser")) {
             open_yt_url(ui, video_id, Some(secs));
         }
         widgets::menu_divider(ui);
-        if widgets::menu_choice(ui, "Altyazılar (C)", app.yt_state.cc_enabled) {
+        if widgets::menu_choice(ui, crate::tr!("yt-captions-shortcut"), app.yt_state.cc_enabled) {
             toggle_cc(app);
         }
-        if widgets::menu_choice(ui, "Sinema Modu (T)", app.yt_state.theater_mode) {
+        if widgets::menu_choice(ui, crate::tr!("yt-theater-mode"), app.yt_state.theater_mode) {
             app.yt_state.theater_mode = !app.yt_state.theater_mode;
         }
-        if widgets::menu_choice(ui, "Pop-Out PiP", app.pip_popup_open) {
+        if widgets::menu_choice(ui, crate::tr!("yt-popout-pip"), app.pip_popup_open) {
             app.pip_popup_open = !app.pip_popup_open;
         }
     });
@@ -1614,15 +1665,15 @@ fn watch_player(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatchD
         cui.spacing_mut().item_spacing.x = 5.0;
 
         let play_glyph = if app.playing() || app.buffering { icon::PAUSE } else { icon::PLAY };
-        if ov_icon_btn(&mut cui, "play", play_glyph, 18.0, "Oynat / Duraklat (K)", false) {
+        if ov_icon_btn(&mut cui, "play", play_glyph, 18.0, crate::tr!("yt-play-pause-shortcut"), false) {
             app.toggle();
         }
-        if ov_icon_btn(&mut cui, "next", icon::SKIP_FORWARD, 17.0, "Sonraki Video", false) {
+        if ov_icon_btn(&mut cui, "next", icon::SKIP_FORWARD, 17.0, crate::tr!("yt-next-video"), false) {
             app.next();
         }
         let mut vol = app.audio.volume();
         let vol_glyph = if vol == 0.0 { icon::VOLUME_X } else if vol < 0.5 { icon::VOLUME_1 } else { icon::VOLUME_2 };
-        if ov_icon_btn(&mut cui, "mute", vol_glyph, 17.0, "Sesi Aç / Kapat (M)", false) {
+        if ov_icon_btn(&mut cui, "mute", vol_glyph, 17.0, crate::tr!("yt-mute-shortcut"), false) {
             super::mini::toggle_mute(app, &cui);
         }
         let vs = cui.add_sized(vec2(64.0, 18.0), egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false));
@@ -1638,32 +1689,41 @@ fn watch_player(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatchD
 
         cui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
-            if ov_icon_btn(ui, "full", icon::EXPAND, 16.0, "Tam Ekran (F)", false) {
+            if ov_icon_btn(ui, "full", icon::EXPAND, 16.0, crate::tr!("yt-fullscreen-shortcut"), false) {
                 app.np_open = true;
                 app.set_video_fullscreen(ui.ctx(), true);
             }
-            if ov_icon_btn(ui, "theater", icon::MAXIMIZE_2, 15.5, if theater { "Varsayılan Görünüm (T)" } else { "Sinema Modu (T)" }, theater) {
+            if ov_icon_btn(ui, "theater", icon::MAXIMIZE_2, 15.5, if theater { crate::tr!("yt-default-view") } else { crate::tr!("yt-theater-mode") }, theater) {
                 app.yt_state.theater_mode = !app.yt_state.theater_mode;
             }
-            if ov_icon_btn(ui, "pip", icon::PICTURE_IN_PICTURE, 16.0, if app.pip_popup_open { "PiP Kapat" } else { "Pop-Out PiP" }, app.pip_popup_open) {
+            if ov_icon_btn(ui, "pip", icon::PICTURE_IN_PICTURE, 16.0, if app.pip_popup_open { crate::tr!("yt-close-pip") } else { crate::tr!("yt-popout-pip") }, app.pip_popup_open) {
                 app.pip_popup_open = !app.pip_popup_open;
             }
-            if ov_icon_btn(ui, "audio-only", icon::HEADPHONES, 16.0, if app.yt_state.audio_only { "Videoyu Aç" } else { "Sadece Ses" }, app.yt_state.audio_only) {
+            if ov_icon_btn(ui, "audio-only", icon::HEADPHONES, 16.0, if app.yt_state.audio_only { crate::tr!("yt-enable-video") } else { crate::tr!("yt-audio-only") }, app.yt_state.audio_only) {
                 app.yt_state.audio_only = !app.yt_state.audio_only;
             }
             let loop_on = app.queue.repeat == Repeat::One;
-            if ov_icon_btn(ui, "loop", icon::REPEAT_1, 16.0, if loop_on { "Döngü Açık" } else { "Videoyu Döngüye Al" }, loop_on) {
+            if ov_icon_btn(ui, "loop", icon::REPEAT_1, 16.0, if loop_on { crate::tr!("yt-loop-on") } else { crate::tr!("yt-loop-video") }, loop_on) {
                 app.queue.repeat = if loop_on { Repeat::Off } else { Repeat::One };
             }
 
-            let q_btn = ui.add(egui::Button::new(RichText::new(format!("{}p", app.video_quality)).font(theme::semibold(11.5)).color(Color32::WHITE)).fill(Color32::from_rgba_unmultiplied(255, 255, 255, 28)).corner_radius(CornerRadius::same(6)))
+            let active_h = app.video.as_ref()
+                .filter(|(id, _)| id == &track.id)
+                .and_then(|(_, p)| p.as_ref().map(|pl| pl.height()))
+                .unwrap_or(app.video_quality);
+            let q_btn = ui.add(egui::Button::new(RichText::new(nowplaying::quality_label(active_h)).font(theme::semibold(11.5)).color(Color32::WHITE)).fill(Color32::from_rgba_unmultiplied(255, 255, 255, 28)).corner_radius(CornerRadius::same(6)))
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Video Kalitesi");
+                .on_hover_text(crate::tr!("yt-video-quality"));
             let mut q_open = false;
             widgets::menu_popup(&q_btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).align(egui::RectAlign::TOP_END).show(|ui| {
                 q_open = true;
-                for q in super::VIDEO_QUALITIES {
-                    if ui.selectable_label(app.video_quality == q, format!("{q}p")).clicked() {
+                let choices: Vec<u32> = if app.yt_state.available_qualities.is_empty() {
+                    super::VIDEO_QUALITIES.to_vec()
+                } else {
+                    app.yt_state.available_qualities.clone()
+                };
+                for q in choices {
+                    if ui.selectable_label(app.video_quality == q, nowplaying::quality_label(q)).clicked() {
                         nowplaying::set_video_quality(app, q);
                         ui.close();
                     }
@@ -1678,7 +1738,7 @@ fn watch_player(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatchD
             };
             let s_btn = ui.add(egui::Button::new(RichText::new(sp_lbl).font(theme::semibold(11.5)).color(Color32::WHITE)).fill(Color32::from_rgba_unmultiplied(255, 255, 255, 28)).corner_radius(CornerRadius::same(6)))
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Oynatma Hızı (< / >)");
+                .on_hover_text(crate::tr!("yt-playback-speed"));
             let mut s_open = false;
             widgets::menu_popup(&s_btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).align(egui::RectAlign::TOP_END).show(|ui| {
                 s_open = true;
@@ -1730,7 +1790,7 @@ fn watch_info(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatchDat
                 let subscribed = wd.and_then(|d| d.subscribed).unwrap_or(false);
                 let busy = app.subscriptions.busy();
                 ui.add_enabled_ui(!busy, |ui| {
-                    if widgets::pill(ui, if subscribed { "Abone Olundu" } else { "Abone Ol" }, None, !subscribed).clicked() {
+                    if widgets::pill(ui, if subscribed { crate::tr!("ui-subscribed") } else { crate::tr!("ui-subscribe") }, None, !subscribed).clicked() {
                         app.actions.push(Action::YtSubscribe { channel_id: cid, on: !subscribed });
                     }
                 });
@@ -1743,28 +1803,28 @@ fn watch_info(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatchDat
         let liked = app.ratings.is_liked(&track.id, &app.liked);
         let disliked = app.ratings.get(&track.id) == Some(SongRating::Dislike);
         let like_lbl = match wd.and_then(|d| d.likes.as_deref()) {
-            Some(l) if !l.is_empty() => format!("Beğen ({l})"),
-            _ => if liked { "Beğenildi".to_owned() } else { "Beğen".to_owned() },
+            Some(l) if !l.is_empty() => crate::tr!("yt-like-count", count = l),
+            _ => if liked { crate::tr!("yt-liked").to_owned() } else { crate::tr!("ui-like").to_owned() },
         };
         if widgets::pill(ui, &like_lbl, Some(icon::HEART), liked).clicked() {
             app.actions.push(Action::Like(track.clone(), !liked));
         }
-        if widgets::pill(ui, if disliked { "Beğenilmedi" } else { "Beğenme" }, Some(icon::THUMBS_DOWN), disliked).clicked() {
+        if widgets::pill(ui, if disliked { crate::tr!("yt-disliked") } else { crate::tr!("yt-dislike") }, Some(icon::THUMBS_DOWN), disliked).clicked() {
             app.actions.push(if disliked { Action::RemoveDislike(track.id.clone()) } else { Action::Dislike(track.clone()) });
         }
-        if widgets::pill(ui, "Daha Sonra İzle", Some(icon::HISTORY), false).clicked() {
+        if widgets::pill(ui, crate::tr!("yt-nav-watch-later"), Some(icon::HISTORY), false).clicked() {
             request_watch_later(app, video_id);
         }
-        if widgets::pill(ui, "Kaydet", Some(icon::LIST_PLUS), false).clicked() {
+        if widgets::pill(ui, crate::tr!("yt-save"), Some(icon::LIST_PLUS), false).clicked() {
             app.actions.push(Action::AddToPlaylist(vec![track.clone()]));
         }
-        if widgets::pill(ui, "İndir (MP4)", Some(icon::DOWNLOAD), false).clicked() {
+        if widgets::pill(ui, crate::tr!("yt-download-mp4"), Some(icon::DOWNLOAD), false).clicked() {
             app.actions.push(Action::YtDownloadVideo(track.clone()));
         }
-        if widgets::pill(ui, "Paylaş", Some(icon::COPY), false).clicked() {
+        if widgets::pill(ui, crate::tr!("ui-share"), Some(icon::COPY), false).clicked() {
             copy_yt_url(app, ui, video_id, None);
         }
-        if widgets::pill(ui, "Tarayıcıda Aç", Some(icon::LINK), false).clicked() {
+        if widgets::pill(ui, crate::tr!("yt-open-in-browser-cap"), Some(icon::LINK), false).clicked() {
             open_yt_url(ui, video_id, None);
         }
     });
@@ -1793,12 +1853,12 @@ fn watch_info(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatchDat
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Bölümler ({})", chapters.len())).font(theme::semibold(13.5)).color(theme::text()));
+                    ui.label(RichText::new(crate::tr!("yt-chapters-count", count = chapters.len())).font(theme::semibold(13.5)).color(theme::text()));
                     if let Some(ch) = active_idx.and_then(|i| chapters.get(i)) {
                         ui.label(RichText::new(format!("• {} {}", fmt_time(ch.start_secs), ch.title)).font(theme::regular(12.5)).color(theme::RED));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let lbl = if app.yt_state.chapters_expanded { "Gizle" } else { "Tümünü Gör" };
+                        let lbl = if app.yt_state.chapters_expanded { crate::tr!("yt-hide") } else { crate::tr!("nav-show-all") };
                         if ui.link(RichText::new(lbl).font(theme::semibold(12.0))).clicked() {
                             app.yt_state.chapters_expanded = !app.yt_state.chapters_expanded;
                         }
@@ -1834,7 +1894,7 @@ fn watch_info(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatchDat
                 };
                 ui.label(RichText::new(shown).font(theme::regular(13.0)).color(theme::text_dim()));
                 if desc.chars().count() > 220 {
-                    let lbl = if app.yt_state.desc_expanded { "Daha az göster" } else { "Daha fazla göster" };
+                    let lbl = if app.yt_state.desc_expanded { crate::tr!("yt-show-less") } else { crate::tr!("yt-show-more") };
                     if ui.link(RichText::new(lbl).font(theme::semibold(12.5))).clicked() {
                         app.yt_state.desc_expanded = !app.yt_state.desc_expanded;
                     }
@@ -1848,7 +1908,7 @@ fn watch_info(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatchDat
     }
 
     ui.add_space(12.0);
-    if widgets::chip(ui, if app.yt_state.watch_comments_open { "Yorumları Gizle" } else { "Yorumları Göster" }, app.yt_state.watch_comments_open).clicked() {
+    if widgets::chip(ui, if app.yt_state.watch_comments_open { crate::tr!("yt-hide-comments") } else { crate::tr!("yt-show-comments") }, app.yt_state.watch_comments_open).clicked() {
         app.yt_state.watch_comments_open = !app.yt_state.watch_comments_open;
     }
     if app.yt_state.watch_comments_open {
@@ -1873,27 +1933,27 @@ fn watch_queue_panel(app: &mut App, ui: &mut Ui) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width().max(180.0));
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Sıra").font(theme::semibold(15.5)).color(theme::text()));
+                ui.label(RichText::new(crate::tr!("ui-queue")).font(theme::semibold(15.5)).color(theme::text()));
                 if let Some(i) = cur {
                     ui.label(RichText::new(format!("({} / {n})", i + 1)).font(theme::regular(12.5)).color(theme::text_dim()));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let chev = if open { icon::CHEVRON_UP } else { icon::CHEVRON_DOWN };
-                    if ov_icon_btn_dark(ui, chev, if open { "Daralt" } else { "Genişlet" }, false) {
+                    if ov_icon_btn_dark(ui, chev, if open { crate::tr!("yt-collapse") } else { crate::tr!("yt-expand") }, false) {
                         app.yt_state.queue_panel_open = !open;
                     }
-                    if ov_icon_btn_dark(ui, icon::TRASH_2, "Sırayı Temizle", false) {
+                    if ov_icon_btn_dark(ui, icon::TRASH_2, crate::tr!("yt-clear-queue"), false) {
                         app.actions.push(Action::QueueClear);
                     }
                     let loop_on = app.queue.repeat == Repeat::One;
-                    if ov_icon_btn_dark(ui, icon::REPEAT_1, if loop_on { "Döngü Açık" } else { "Döngü" }, loop_on) {
+                    if ov_icon_btn_dark(ui, icon::REPEAT_1, if loop_on { crate::tr!("yt-loop-on") } else { crate::tr!("yt-loop") }, loop_on) {
                         app.queue.repeat = if loop_on { Repeat::Off } else { Repeat::One };
                     }
                 });
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if widgets::chip(ui, if app.autoplay { "Otomatik Oynat: Açık" } else { "Otomatik Oynat: Kapalı" }, app.autoplay).clicked() {
+                if widgets::chip(ui, if app.autoplay { crate::tr!("yt-autoplay-on") } else { crate::tr!("yt-autoplay-off") }, app.autoplay).clicked() {
                     app.autoplay = !app.autoplay;
                 }
             });
@@ -1949,15 +2009,15 @@ fn watch_queue_panel(app: &mut App, ui: &mut Ui) {
                         let del_r = Rect::from_center_size(pos2(r.right() - 14.0, btn_y), Vec2::splat(22.0));
                         let down_r = Rect::from_center_size(pos2(r.right() - 38.0, btn_y), Vec2::splat(22.0));
                         let up_r = Rect::from_center_size(pos2(r.right() - 62.0, btn_y), Vec2::splat(22.0));
-                        if small_row_btn(ui, del_r, ("ytq-del", i), icon::X, "Sıradan Çıkar") {
+                        if small_row_btn(ui, del_r, ("ytq-del", i), icon::X, crate::tr!("ui-remove-queue")) {
                             act_clicked = true;
                             app.actions.push(Action::QueueRemove(i));
                         }
-                        if i + 1 < entries.len() && small_row_btn(ui, down_r, ("ytq-dn", i), icon::CHEVRON_DOWN, "Aşağı Taşı") {
+                        if i + 1 < entries.len() && small_row_btn(ui, down_r, ("ytq-dn", i), icon::CHEVRON_DOWN, crate::tr!("yt-move-down")) {
                             act_clicked = true;
                             app.actions.push(Action::QueueMove { from: i, gap: i + 2, id: tr.id.clone(), entry: None });
                         }
-                        if i > 0 && small_row_btn(ui, up_r, ("ytq-up", i), icon::CHEVRON_UP, "Yukarı Taşı") {
+                        if i > 0 && small_row_btn(ui, up_r, ("ytq-up", i), icon::CHEVRON_UP, crate::tr!("yt-move-up")) {
                             act_clicked = true;
                             app.actions.push(Action::QueueMove { from: i, gap: i - 1, id: tr.id.clone(), entry: None });
                         }
@@ -1965,34 +2025,34 @@ fn watch_queue_panel(app: &mut App, ui: &mut Ui) {
 
                     widgets::right_click_menu(&resp).show(|ui| {
                         widgets::menu_body(ui, 230.0);
-                        if widgets::menu_action(ui, Some(icon::PLAY), "Sıradaki Olarak Çal") {
+                        if widgets::menu_action(ui, Some(icon::PLAY), crate::tr!("player-play-next")) {
                             app.actions.push(Action::QueueNext(i));
                         }
-                        if widgets::menu_action(ui, Some(icon::X), "Sıradan Çıkar") {
+                        if widgets::menu_action(ui, Some(icon::X), crate::tr!("ui-remove-queue")) {
                             app.actions.push(Action::QueueRemove(i));
                         }
-                        if widgets::menu_action(ui, Some(icon::HISTORY), "Daha Sonra İzle'ye Kaydet") {
+                        if widgets::menu_action(ui, Some(icon::HISTORY), crate::tr!("yt-save-to-watch-later")) {
                             request_watch_later(app, &tr.id);
                         }
-                        if widgets::menu_action(ui, Some(icon::LIST_CHECKS), "Oynatma Listesine Kaydet…") {
+                        if widgets::menu_action(ui, Some(icon::LIST_CHECKS), crate::tr!("yt-save-to-playlist")) {
                             app.actions.push(Action::AddToPlaylist(vec![tr.clone()]));
                         }
-                        if widgets::menu_action(ui, Some(icon::DOWNLOAD), "Videoyu İndir (MP4)") {
+                        if widgets::menu_action(ui, Some(icon::DOWNLOAD), crate::tr!("yt-download-video-mp4")) {
                             app.actions.push(Action::YtDownloadVideo(tr.clone()));
                         }
-                        if widgets::menu_action(ui, Some(icon::HEADPHONES), "Sesi İndir") {
+                        if widgets::menu_action(ui, Some(icon::HEADPHONES), crate::tr!("yt-download-audio")) {
                             app.actions.push(Action::Download(tr.clone()));
                         }
                         if let Some(cid) = tr.first_artist_id().filter(|id| id.starts_with("UC")) {
-                            if widgets::menu_action(ui, Some(icon::USER), "Kanala Git") {
+                            if widgets::menu_action(ui, Some(icon::USER), crate::tr!("yt-go-to-channel")) {
                                 app.actions.push(Action::Go(Page::YtChannel(cid.to_owned())));
                             }
                         }
                         widgets::menu_divider(ui);
-                        if widgets::menu_action(ui, Some(icon::COPY), "Bağlantıyı Kopyala") {
+                        if widgets::menu_action(ui, Some(icon::COPY), crate::tr!("ui-copy-link")) {
                             copy_yt_url(app, ui, &tr.id, None);
                         }
-                        if widgets::menu_action(ui, Some(icon::LINK), "Tarayıcıda Aç") {
+                        if widgets::menu_action(ui, Some(icon::LINK), crate::tr!("yt-open-in-browser")) {
                             open_yt_url(ui, &tr.id, None);
                         }
                     });
@@ -2004,7 +2064,7 @@ fn watch_queue_panel(app: &mut App, ui: &mut Ui) {
                 if entries.len() <= 1 {
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Sıraya video eklemek için videolara sağ tıkla veya + butonunu kullan.")
+                        RichText::new(crate::tr!("yt-queue-empty-hint"))
                             .font(theme::regular(11.5))
                             .color(theme::text_dim()),
                     );
@@ -2014,16 +2074,16 @@ fn watch_queue_panel(app: &mut App, ui: &mut Ui) {
 }
 
 fn watch_related(app: &mut App, ui: &mut Ui, wd: Option<&YtWatchData>) {
-    ui.label(RichText::new("Önerilen Videolar").font(theme::semibold(16.0)).color(theme::text()));
+    ui.label(RichText::new(crate::tr!("yt-related-videos")).font(theme::semibold(16.0)).color(theme::text()));
     ui.add_space(8.0);
     let Some(data) = wd else {
         if app.yt_state.watch_loading {
-            loading_note(ui, "Öneriler yükleniyor…");
+            loading_note(ui, crate::tr!("yt-related-loading"));
         }
         return;
     };
     if data.related.is_empty() {
-        widgets::note(ui, "Önerilen video bulunamadı.", theme::regular(13.0), theme::text_dim());
+        widgets::note(ui, crate::tr!("yt-related-empty"), theme::regular(13.0), theme::text_dim());
         return;
     }
     for v in &data.related {
@@ -2135,21 +2195,21 @@ pub(super) fn pip_popup(app: &mut App, ctx: &egui::Context, _now: f64) {
             );
 
             let close_r = Rect::from_center_size(pos2(top_bar.right() - 18.0, top_bar.center().y), Vec2::splat(26.0));
-            let close_resp = ui.interact(close_r, egui::Id::unique("yt-pip-close"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Kapat");
+            let close_resp = ui.interact(close_r, egui::Id::unique("yt-pip-close"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::tr!("ui-close"));
             widgets::icon_at(ui, close_r.center(), icon::X, 15.0, Color32::WHITE);
             if close_resp.clicked() {
                 close_pip = true;
             }
 
             let ret_r = Rect::from_center_size(pos2(top_bar.right() - 48.0, top_bar.center().y), Vec2::splat(26.0));
-            let ret_resp = ui.interact(ret_r, egui::Id::unique("yt-pip-return"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Ana Pencereye Dön");
+            let ret_resp = ui.interact(ret_r, egui::Id::unique("yt-pip-return"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::tr!("yt-return-to-main"));
             widgets::icon_at(ui, ret_r.center(), icon::SHRINK, 15.0, Color32::WHITE);
             if ret_resp.clicked() {
                 return_main = true;
             }
 
             let cc_r = Rect::from_center_size(pos2(top_bar.right() - 80.0, top_bar.center().y), vec2(30.0, 22.0));
-            let cc_resp = ui.interact(cc_r, egui::Id::unique("yt-pip-cc"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Altyazılar (C)");
+            let cc_resp = ui.interact(cc_r, egui::Id::unique("yt-pip-cc"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::tr!("yt-captions-shortcut"));
             let cc_fill = if app.yt_state.cc_enabled { Color32::from_rgb(255, 48, 72) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 36) };
             ui.painter().rect_filled(cc_r, CornerRadius::same(5), cc_fill);
             ui.painter().text(cc_r.center(), Align2::CENTER_CENTER, "CC", theme::bold(10.5), Color32::WHITE);
@@ -2226,34 +2286,34 @@ pub(super) fn pip_popup(app: &mut App, ctx: &egui::Context, _now: f64) {
 fn video_context_menu(app: &mut App, _ui: &Ui, resp: &egui::Response, v: &YtVideo) {
     widgets::right_click_menu(resp).show(|ui| {
         widgets::menu_body(ui, 235.0);
-        if widgets::menu_action(ui, Some(icon::PLAY), "Sıradaki Olarak Çal") {
+        if widgets::menu_action(ui, Some(icon::PLAY), crate::tr!("player-play-next")) {
             app.actions.push(Action::PlayNext(v.into_track()));
         }
-        if widgets::menu_action(ui, Some(icon::LIST_PLUS), "Sıraya Ekle") {
+        if widgets::menu_action(ui, Some(icon::LIST_PLUS), crate::tr!("yt-add-to-queue")) {
             app.actions.push(Action::Enqueue(v.into_track()));
         }
-        if widgets::menu_action(ui, Some(icon::HISTORY), "Daha Sonra İzle'ye Kaydet") {
+        if widgets::menu_action(ui, Some(icon::HISTORY), crate::tr!("yt-save-to-watch-later")) {
             request_watch_later(app, &v.id);
         }
-        if widgets::menu_action(ui, Some(icon::LIST_CHECKS), "Oynatma Listesine Kaydet…") {
+        if widgets::menu_action(ui, Some(icon::LIST_CHECKS), crate::tr!("yt-save-to-playlist")) {
             app.actions.push(Action::AddToPlaylist(vec![v.into_track()]));
         }
         widgets::menu_divider(ui);
         if let Some(cid) = &v.channel_id {
-            if widgets::menu_action(ui, Some(icon::USER), "Kanala Git") {
+            if widgets::menu_action(ui, Some(icon::USER), crate::tr!("yt-go-to-channel")) {
                 app.actions.push(Action::Go(Page::YtChannel(cid.clone())));
             }
         }
-        if widgets::menu_action(ui, Some(icon::COPY), "Bağlantıyı Kopyala") {
+        if widgets::menu_action(ui, Some(icon::COPY), crate::tr!("ui-copy-link")) {
             copy_yt_url(app, ui, &v.id, None);
         }
-        if widgets::menu_action(ui, Some(icon::LINK), "Tarayıcıda Aç") {
+        if widgets::menu_action(ui, Some(icon::LINK), crate::tr!("yt-open-in-browser")) {
             open_yt_url(ui, &v.id, None);
         }
-        if widgets::menu_action(ui, Some(icon::DOWNLOAD), "Videoyu İndir (MP4)") {
+        if widgets::menu_action(ui, Some(icon::DOWNLOAD), crate::tr!("yt-download-video-mp4")) {
             app.actions.push(Action::YtDownloadVideo(v.into_track()));
         }
-        if widgets::menu_action(ui, Some(icon::HEADPHONES), "Sesi İndir") {
+        if widgets::menu_action(ui, Some(icon::HEADPHONES), crate::tr!("yt-download-audio")) {
             app.actions.push(Action::Download(v.into_track()));
         }
     });
@@ -2265,8 +2325,8 @@ fn paint_thumb_quick_actions(app: &mut App, ui: &mut Ui, thumb_r: Rect, v: &YtVi
     let wl_r = Rect::from_min_size(pos2(thumb_r.right() - 62.0, thumb_r.top() + 6.0), Vec2::splat(26.0));
 
     for (rect, id_tag, glyph, tip, is_wl) in [
-        (wl_r, "wl", icon::HISTORY, "Daha Sonra İzle", true),
-        (q_r, "eq", icon::LIST_PLUS, "Sıraya Ekle", false),
+        (wl_r, "wl", icon::HISTORY, crate::tr!("yt-nav-watch-later"), true),
+        (q_r, "eq", icon::LIST_PLUS, crate::tr!("yt-add-to-queue"), false),
     ] {
         let btn_resp = ui
             .interact(rect, ui.scope_id().with(("yt-qa", id_tag, &v.id)), Sense::click())
@@ -2315,9 +2375,9 @@ fn shorts_shelf(app: &mut App, ui: &mut Ui, shorts: &[YtVideo]) {
                 let (b_r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
                 ui.painter().circle_filled(b_r.center(), 11.0, Color32::from_rgb(255, 28, 48));
                 widgets::icon_at(ui, b_r.center(), icon::PLAY, 11.0, Color32::WHITE);
-                ui.label(RichText::new(format!("Shorts ({})", shorts.len())).font(theme::bold(17.0)).color(theme::text()));
+                ui.label(RichText::new(crate::tr!("yt-shorts-count", count = shorts.len())).font(theme::bold(17.0)).color(theme::text()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if widgets::chip(ui, if hidden { "Göster" } else { "Gizle" }, false).clicked() {
+                    if widgets::chip(ui, if hidden { crate::tr!("yt-show") } else { crate::tr!("yt-hide") }, false).clicked() {
                         app.yt_state.shorts_hidden = !hidden;
                     }
                 });
@@ -2431,11 +2491,11 @@ pub(super) fn shorts_viewer(app: &mut App, ui: &mut Ui, video_id: &str, now: f64
         ui.add_space(40.0);
         ui.vertical_centered(|ui| {
             if app.yt_state.home_loading {
-                loading_note(ui, "Shorts akışı yükleniyor…");
+                loading_note(ui, crate::tr!("yt-shorts-loading"));
             } else {
-                widgets::note(ui, "Henüz Shorts akışı yüklenmedi.", theme::regular(14.0), theme::text_dim());
+                widgets::note(ui, crate::tr!("yt-shorts-empty"), theme::regular(14.0), theme::text_dim());
                 ui.add_space(10.0);
-                if widgets::pill(ui, "Ana Sayfaya Dön", Some(icon::HOUSE), true).clicked() {
+                if widgets::pill(ui, crate::tr!("yt-back-to-home"), Some(icon::HOUSE), true).clicked() {
                     app.actions.push(Action::Go(Page::YtHome));
                 }
             }
@@ -2522,7 +2582,7 @@ pub(super) fn shorts_viewer(app: &mut App, ui: &mut Ui, video_id: &str, now: f64
         ui.painter().text(
             stage_rect.center(),
             Align2::CENTER_CENTER,
-            "Pop-Out PiP penceresinde",
+            crate::tr!("yt-pip-playing-short"),
             theme::semibold(15.0),
             Color32::WHITE,
         );
@@ -2585,17 +2645,17 @@ pub(super) fn shorts_viewer(app: &mut App, ui: &mut Ui, video_id: &str, now: f64
     let top_inner = top_r.shrink2(vec2(10.0, 6.0));
     let mut tui = ui.new_child(egui::UiBuilder::new().max_rect(top_inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
     tui.spacing_mut().item_spacing.x = 6.0;
-    if ov_icon_btn(&mut tui, "short-back", icon::CHEVRON_LEFT, 17.0, "Geri", false) {
+    if ov_icon_btn(&mut tui, "short-back", icon::CHEVRON_LEFT, 17.0, crate::tr!("nav-back"), false) {
         app.actions.push(Action::Go(Page::YtHome));
     }
-    tui.label(RichText::new(format!("Shorts  {} / {}", idx + 1, total)).font(theme::semibold(12.5)).color(Color32::WHITE));
+    tui.label(RichText::new(crate::tr!("yt-shorts-counter", current = idx + 1, total = total)).font(theme::semibold(12.5)).color(Color32::WHITE));
     tui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let cc_pop_id = ui.scope_id().with("yt-short-cc-pop");
         let _ = cc_menu_button(app, ui, cc_pop_id);
         let vol = app.audio.volume();
         let vol_glyph = if vol == 0.0 { icon::VOLUME_X } else { icon::VOLUME_2 };
-        if ov_icon_btn(ui, "short-mute", vol_glyph, 16.0, "Sesi Aç / Kapat (M)", false) {
+        if ov_icon_btn(ui, "short-mute", vol_glyph, 16.0, crate::tr!("yt-mute-shortcut"), false) {
             super::mini::toggle_mute(app, ui);
         }
     });
@@ -2657,7 +2717,7 @@ pub(super) fn shorts_viewer(app: &mut App, ui: &mut Ui, video_id: &str, now: f64
     let act_x = stage_rect.right() + 34.0;
     let liked = app.ratings.is_liked(&track.id, &app.liked);
     let disliked = app.ratings.get(&track.id) == Some(SongRating::Dislike);
-    let like_label = wd.as_ref().and_then(|d| d.likes.as_deref()).filter(|s| !s.is_empty()).unwrap_or("Beğen");
+    let like_label = wd.as_ref().and_then(|d| d.likes.as_deref()).filter(|s| !s.is_empty()).unwrap_or(crate::tr!("ui-like"));
 
     let short_btn = |ui: &Ui, y: f32, tag: &str, glyph: char, lbl: &str, active: bool| -> bool {
         let c = pos2(act_x, y);
@@ -2680,20 +2740,20 @@ pub(super) fn shorts_viewer(app: &mut App, ui: &mut Ui, video_id: &str, now: f64
     if short_btn(ui, base_y, "like", icon::HEART, like_label, liked) {
         app.actions.push(Action::Like(track.clone(), !liked));
     }
-    if short_btn(ui, base_y + 66.0, "dislike", icon::THUMBS_DOWN, "Beğenme", disliked) {
+    if short_btn(ui, base_y + 66.0, "dislike", icon::THUMBS_DOWN, crate::tr!("yt-dislike"), disliked) {
         app.actions.push(if disliked { Action::RemoveDislike(track.id.clone()) } else { Action::Dislike(track.clone()) });
     }
-    if short_btn(ui, base_y + 132.0, "comments", icon::LIST_MUSIC, "Yorumlar", app.yt_state.shorts_comments_open) {
+    if short_btn(ui, base_y + 132.0, "comments", icon::LIST_MUSIC, crate::tr!("yt-comments"), app.yt_state.shorts_comments_open) {
         app.yt_state.shorts_comments_open = !app.yt_state.shorts_comments_open;
     }
-    if short_btn(ui, base_y + 198.0, "share", icon::COPY, "Paylaş", false) {
+    if short_btn(ui, base_y + 198.0, "share", icon::COPY, crate::tr!("ui-share"), false) {
         ui.ctx().copy_text(format!("https://www.youtube.com/shorts/{}", cur.id));
-        app.toast("Shorts bağlantısı kopyalandı");
+        app.toast(crate::tr!("yt-shorts-copied"));
     }
     if short_btn(ui, base_y + 264.0, "pip", icon::PICTURE_IN_PICTURE, "PiP", app.pip_popup_open) {
         app.pip_popup_open = !app.pip_popup_open;
     }
-    if short_btn(ui, base_y + 330.0, "watch", icon::EXPAND, "Tam İzle", false) {
+    if short_btn(ui, base_y + 330.0, "watch", icon::EXPAND, crate::tr!("yt-shorts-full-watch"), false) {
         app.actions.push(Action::Go(Page::YtWatch(cur.id.clone())));
     }
 
@@ -2702,8 +2762,8 @@ pub(super) fn shorts_viewer(app: &mut App, ui: &mut Ui, video_id: &str, now: f64
     let up_c = pos2(nav_x, avail.center().y - 30.0);
     let dn_c = pos2(nav_x, avail.center().y + 30.0);
     for (center, tag, glyph, tip, enabled, delta) in [
-        (up_c, "up", icon::CHEVRON_UP, "Önceki Short (Yukarı Ok)", idx > 0, -1_isize),
-        (dn_c, "dn", icon::CHEVRON_DOWN, "Sonraki Short (Aşağı Ok)", idx + 1 < total, 1_isize),
+        (up_c, "up", icon::CHEVRON_UP, crate::tr!("yt-shorts-prev"), idx > 0, -1_isize),
+        (dn_c, "dn", icon::CHEVRON_DOWN, crate::tr!("yt-shorts-next"), idx + 1 < total, 1_isize),
     ] {
         let r = Rect::from_center_size(center, Vec2::splat(42.0));
         let resp = ui
@@ -2735,9 +2795,9 @@ pub(super) fn shorts_viewer(app: &mut App, ui: &mut Ui, video_id: &str, now: f64
             .inner_margin(egui::Margin::same(12))
             .show(&mut cui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Yorumlar").font(theme::semibold(16.0)).color(theme::text()));
+                    ui.label(RichText::new(crate::tr!("yt-comments")).font(theme::semibold(16.0)).color(theme::text()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ov_icon_btn_dark(ui, icon::X, "Kapat", false) {
+                        if ov_icon_btn_dark(ui, icon::X, crate::tr!("ui-close"), false) {
                             app.yt_state.shorts_comments_open = false;
                         }
                     });
@@ -2916,11 +2976,11 @@ fn load_more_btn(ui: &mut Ui, loading: bool) -> bool {
     if loading {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(RichText::new("Yükleniyor…").font(theme::regular(13.0)).color(theme::text_dim()));
+            ui.label(RichText::new(crate::tr!("yt-loading")).font(theme::regular(13.0)).color(theme::text_dim()));
         });
         false
     } else {
-        widgets::pill(ui, "Daha Fazla Yükle", None, false).clicked()
+        widgets::pill(ui, crate::tr!("yt-load-more"), None, false).clicked()
     }
 }
 
@@ -2989,7 +3049,7 @@ pub(super) fn floating_miniplayer(app: &mut App, ctx: &egui::Context, _now: f64)
                         ui.painter().text(
                             stage_rect.center(),
                             Align2::CENTER_CENTER,
-                            "PiP penceresinde oynatılıyor",
+                            crate::tr!("yt-pip-mini"),
                             theme::semibold(13.5),
                             Color32::WHITE,
                         );
@@ -3000,7 +3060,7 @@ pub(super) fn floating_miniplayer(app: &mut App, ctx: &egui::Context, _now: f64)
                         ui.painter().text(
                             stage_rect.center(),
                             Align2::CENTER_CENTER,
-                            "Sadece Ses Modu",
+                            crate::tr!("yt-audio-only-mode"),
                             theme::semibold(13.5),
                             Color32::WHITE,
                         );
@@ -3044,14 +3104,14 @@ pub(super) fn floating_miniplayer(app: &mut App, ctx: &egui::Context, _now: f64)
                     let stage_resp = ui
                         .interact(click_stage, ui.scope_id().with("yt-float-stage"), Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Videoya Dön");
+                        .on_hover_text(crate::tr!("yt-return-to-video"));
                     if stage_resp.clicked() {
                         app.actions.push(Action::Go(Page::YtWatch(track.id.clone())));
                     }
 
                     if hovered || !app.playing() {
                         let expand_r = Rect::from_center_size(pos2(stage_rect.left() + 20.0, stage_rect.top() + 18.0), Vec2::splat(26.0));
-                        let er = ui.interact(expand_r, ui.scope_id().with("yt-float-expand"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Videoyu Büyüt");
+                        let er = ui.interact(expand_r, ui.scope_id().with("yt-float-expand"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::tr!("yt-expand-video"));
                         ui.painter().circle_filled(expand_r.center(), 13.0, Color32::from_rgba_unmultiplied(0, 0, 0, 170));
                         widgets::icon_at(ui, expand_r.center(), icon::MAXIMIZE_2, 13.5, Color32::WHITE);
                         if er.clicked() {
@@ -3059,7 +3119,7 @@ pub(super) fn floating_miniplayer(app: &mut App, ctx: &egui::Context, _now: f64)
                         }
 
                         let close_r = Rect::from_center_size(pos2(stage_rect.right() - 20.0, stage_rect.top() + 18.0), Vec2::splat(26.0));
-                        let cr = ui.interact(close_r, ui.scope_id().with("yt-float-close"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Kapat");
+                        let cr = ui.interact(close_r, ui.scope_id().with("yt-float-close"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::tr!("ui-close"));
                         ui.painter().circle_filled(close_r.center(), 13.0, Color32::from_rgba_unmultiplied(0, 0, 0, 170));
                         widgets::icon_at(ui, close_r.center(), icon::X, 14.0, Color32::WHITE);
                         if cr.clicked() {
@@ -3074,7 +3134,7 @@ pub(super) fn floating_miniplayer(app: &mut App, ctx: &egui::Context, _now: f64)
                     let controls_w = 136.0;
                     let text_w = (pad_r.width() - controls_w).max(60.0);
                     let title_r = Rect::from_min_size(pad_r.min, vec2(text_w, pad_r.height()));
-                    let tr = ui.interact(title_r, ui.scope_id().with("yt-float-title"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Videoya Dön");
+                    let tr = ui.interact(title_r, ui.scope_id().with("yt-float-title"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::tr!("yt-return-to-video"));
                     widgets::text_at_elided(ui, pos2(pad_r.left(), pad_r.top() + 1.0), &track.title, theme::semibold(12.5), Color32::WHITE, text_w - 6.0);
                     widgets::text_at_elided(ui, pos2(pad_r.left(), pad_r.top() + 21.0), &track.artist_line(), theme::regular(11.0), Color32::from_gray(175), text_w - 6.0);
                     if tr.clicked() {
@@ -3084,17 +3144,17 @@ pub(super) fn floating_miniplayer(app: &mut App, ctx: &egui::Context, _now: f64)
                     let btn_row = Rect::from_min_max(pos2(title_r.right(), pad_r.top()), pad_r.max);
                     let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(btn_row).layout(egui::Layout::right_to_left(egui::Align::Center)));
                     bui.spacing_mut().item_spacing.x = 4.0;
-                    if ov_icon_btn_dark(&mut bui, icon::PICTURE_IN_PICTURE, if app.pip_popup_open { "PiP Kapat" } else { "Pop-Out PiP" }, app.pip_popup_open) {
+                    if ov_icon_btn_dark(&mut bui, icon::PICTURE_IN_PICTURE, if app.pip_popup_open { crate::tr!("yt-close-pip") } else { crate::tr!("yt-popout-pip") }, app.pip_popup_open) {
                         app.pip_popup_open = !app.pip_popup_open;
                     }
-                    if ov_icon_btn_dark(&mut bui, icon::LIST_MUSIC, "Sıra", app.queue_open) {
+                    if ov_icon_btn_dark(&mut bui, icon::LIST_MUSIC, crate::tr!("ui-queue"), app.queue_open) {
                         app.toggle_queue();
                     }
-                    if ov_icon_btn_dark(&mut bui, icon::SKIP_FORWARD, "Sonraki Video", false) {
+                    if ov_icon_btn_dark(&mut bui, icon::SKIP_FORWARD, crate::tr!("yt-next-video"), false) {
                         app.next();
                     }
                     let play_glyph = if app.playing() || app.buffering { icon::PAUSE } else { icon::PLAY };
-                    if ov_icon_btn_dark(&mut bui, play_glyph, "Oynat / Duraklat", true) {
+                    if ov_icon_btn_dark(&mut bui, play_glyph, crate::tr!("yt-play-pause"), true) {
                         app.toggle();
                     }
                 });

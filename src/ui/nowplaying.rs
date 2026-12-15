@@ -2081,13 +2081,26 @@ fn cover_clip(app: &mut App, ctx: &egui::Context, track: &crate::model::Track, p
 /// Play videos at most `height` tall, the one on show too: it carries on from where the
 /// song is, at the new quality, once that has loaded.
 pub(super) fn set_video_quality(app: &mut App, height: u32) {
-    if app.video_quality == height {
+    if app.video_quality == height && app.yt_state.video_failed_id.is_none() {
         return;
     }
     app.video_quality = height;
+    app.yt_state.video_failed_id = None;
     if let Some((id, player)) = &mut app.video {
         *player = None;
         app.backend.request(crate::backend::Req::VideoStream { video_id: id.clone(), max_height: height });
+    } else if let Some(track) = app.current().cloned() {
+        app.video = Some((track.id.clone(), None));
+        app.backend.request(crate::backend::Req::VideoStream { video_id: track.id, max_height: height });
+    }
+}
+
+pub(super) fn quality_label(h: u32) -> String {
+    match h {
+        4320 => "4320p (8K)".to_owned(),
+        2160 => "2160p (4K)".to_owned(),
+        1440 => "1440p (2K)".to_owned(),
+        _ => format!("{h}p"),
     }
 }
 
@@ -2098,6 +2111,9 @@ pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::mod
     if (app.window_hidden && !app.pip_popup_open) || (app.mini.busy() && !super::mini::video_active() && !app.pip_popup_open) {
         return None;
     }
+    if app.yt_state.video_failed_id.as_deref() == Some(track.id.as_str()) {
+        return None;
+    }
     if app.video.as_ref().is_none_or(|(id, _)| *id != track.id) {
         app.video = Some((track.id.clone(), None));
         app.video_frame = None;
@@ -2106,7 +2122,10 @@ pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::mod
         app.backend.request(crate::backend::Req::VideoStream { video_id: track.id.clone(), max_height: app.video_quality });
     }
     // On its way at another quality: the last picture stays up meanwhile.
-    let Some(player) = app.video.as_ref()?.1.as_ref() else { return app.video_frame.clone() };
+    let Some(player) = app.video.as_ref()?.1.as_ref() else {
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        return app.video_frame.clone();
+    };
     if player.failed() {
         return None;
     }
@@ -2154,8 +2173,8 @@ pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::mod
     if app.playing() {
         super::pace::repaint_after(ctx, std::time::Duration::from_millis(16));
     } else if app.video_frame.is_none() {
-        // Paused or still loading: the first frame shows when it's here, or after a seek.
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        // Paused or still loading: the first frame shows ASAP.
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
     app.video_frame.clone()
 }
@@ -2181,12 +2200,26 @@ fn lyrics_panel(app: &mut App, ui: &mut Ui, rect: Rect, now: f64, centered: bool
         .or_else(|| app.lyrics_custom.then(|| set.sources.first()).flatten())
         .filter(|l| !hide_break_only || !l.lines.iter().all(|x| x.instrumental));
     if let Some(lyrics) = chosen {
-        let panel = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - 4.0));
+        let mut panel = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - 4.0));
+        if let Some((_, status)) = app.music_ai_status.as_ref().filter(|(vid, _)| vid == &id) {
+            let banner = Rect::from_min_max(panel.min, pos2(panel.right(), (panel.top() + 28.0).min(panel.bottom())));
+            let text = widgets::galley(ui, status, theme::semibold(12.5), app.accent_color(), (banner.width() - 8.0).max(40.0));
+            ui.painter().galley(pos2(banner.left() + 4.0, banner.center().y - text.size().y / 2.0), text, app.accent_color());
+            panel.min.y = banner.bottom() + 4.0;
+        }
         if lyrics.sync == Sync::None {
             plain_lyrics(app, ui, panel, lyrics);
         } else {
             synced(app, ui, panel, &id, lyrics, now, centered);
         }
+    } else if let Some((_, status)) = app.music_ai_status.as_ref().filter(|(vid, _)| vid == &id) {
+        let msg = status.clone();
+        ui.add_space(rect.height() * 0.35);
+        ui.vertical_centered(|ui| {
+            widgets::loader(ui);
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(msg).font(theme::semibold(15.0)).color(app.accent_color()));
+        });
     } else {
         ui.add_space(rect.height() * 0.4);
         ui.vertical_centered(|ui| {

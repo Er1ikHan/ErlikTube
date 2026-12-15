@@ -52,3 +52,37 @@ discord-view-album = Albümü görüntüle
 status-kept-downloaded = İndirilmiş tut: bu çalma listesine eklenen şarkılar da indirilir
 status-not-kept-downloaded = Artık indirilmiş tutulmuyor. İndirilmiş şarkılar durur
 status-resumed-at = Kaldığınız yerden, { $time } konumundan
+
+## Tamamlanan Türkçe Çeviriler
+status-added-playlists =
+    { $count ->
+        [one] Çalma listesine eklendi
+       *[other] { $count } çalma listesine eklendi
+    }
+status-removed-playlists =
+    { $count ->
+        [one] Çalma listesinden çıkarıldı
+       *[other] { $count } çalma listesinden çıkarıldı
+    }
+status-playlists-updated = Çalma listeleri güncellendi
+status-speed-dial-pinned = Tekrar Dinle'ye sabitlendi
+status-speed-dial-unpinned = Tekrar Dinle'den kaldırıldı
+status-hidden-from-sidebar = Kenar çubuğundan gizlendi. Kitaplık › Çalma listeleri menüsünden tekrar gösterebilirsiniz.
+status-monthly-audience =
+    { $count ->
+        [one] Aylık { $shown } dinleyici
+       *[other] Aylık { $shown } dinleyici
+    }
+status-kept-cleaned-up =
+    { $count ->
+        [one] Korunan listeden çıkarılan 1 şarkı silindi
+       *[other] Korunan listelerden çıkarılan { $count } şarkı silindi
+    }
+status-settings-exported = Ayarlar dışa aktarıldı
+status-settings-export-failed = Ayarlar dışa aktarılamadı: { $error }
+status-settings-imported = Ayarlar içe aktarıldı. Yeniden başlatılıyor…
+status-settings-not-a-settings-file = Bu dosya bu uygulamaya ait bir ayarlar dosyası değil veya bozuk. Hiçbir şey değiştirilmedi.
+status-settings-from-newer-app = Bu ayarlar uygulamanın daha yeni bir sürümünden alınmış. Önce uygulamayı güncelleyin. Hiçbir şey değiştirilmedi.
+status-settings-file-empty = Bu ayarlar dosyasında hiç ayar yok. Hiçbir şey değiştirilmedi.
+status-settings-file-unreadable = Bu dosya okunamadı. Hiçbir şey değiştirilmedi.
+status-settings-bad-value = Bu ayarlar dosyasında “{ $setting }” için geçersiz bir değer var. Hiçbir şey değiştirilmedi.

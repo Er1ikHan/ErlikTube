@@ -80,3 +80,7 @@ player-sleep-timer = Uyku zamanlayıcısı
 player-sleep-off = Kapalı
 player-sleep-minutes = { $minutes } dk
 player-sleep-song-end = Şarkının sonu
+
+## Tamamlanan Türkçe Çeviriler
+player-search-lyrics = Şarkı sözü ara…
+player-reset-lyrics = Otomatik sözlere sıfırla

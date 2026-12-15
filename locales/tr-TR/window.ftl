@@ -55,3 +55,14 @@ palette-actions = Eylemler
 palette-title = Komut paleti
 palette-search = Sayfalarda, ayarlarda, oynatma listelerinde ve işlemlerde arama yapın
 palette-search-for = “{ $query }”yi arayın
+
+## Tamamlanan Türkçe Çeviriler
+window-mac-settings = Ayarlar…
+window-mac-window = Pencere
+window-mac-close = Kapat
+window-startup-error-title = ErlikTube açılamadı
+window-startup-error-log = Ayrıntılar { $path } dosyasına yazıldı.
+widget-hide-from-sidebar = Kenar çubuğundan gizle
+widget-show-in-sidebar = Kenar çubuğunda göster
+widget-pin-speed-dial = Tekrar Dinle'ye sabitle
+widget-unpin-speed-dial = Tekrar Dinle'den kaldır

@@ -48,3 +48,7 @@ status-skipped-track = “{ $title }” atlandı: { $reason }
 status-track-failed = “{ $title }” oynatılamıyor: { $reason }
 status-track-from-device = Diğer cihazınızdan “{ $title }”yi aldım. Devam etmek için oynat tuşuna basın.
 status-track-disconnected = “{ $title }” oynatılırken bağlantı kesildi. Devam etmek için oynat tuşuna basın.
+
+## Tamamlanan Türkçe Çeviriler
+status-playlist-exported = “{ $title }” dışa aktarıldı
+status-export-repeated-page = YouTube Music bu çalma listesinin aynı sayfasını iki kez gönderdi, bu nedenle dışa aktarılamadı. Daha sonra tekrar deneyin.

@@ -55,3 +55,7 @@ recognize-play = Oynat
 recognize-playlist = Çalma listesine ekle
 recognize-cancel = İptal
 recognize-dismiss = Kapat
+
+## Tamamlanan Türkçe Çeviriler
+toast-lyrics-saved = Şarkı sözleri kaydedildi
+toast-lyrics-reset-failed = Şarkı sözleri sıfırlanamadı

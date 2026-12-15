@@ -27,8 +27,10 @@ const WHISPER_FALLBACK_ZIP: &str = "https://github.com/ggml-org/whisper.cpp/rele
 const MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin";
 const MODEL_FILE: &str = "ggml-base.bin";
 const CHUNK_SECS: usize = 45;
+const MUSIC_CHUNK_SECS: usize = 30;
 const TARGET_RATE: u32 = 16_000;
 const RANGE_CHUNK_BYTES: u64 = 1_048_576; // 1 MiB ranged reads for googlevideo.com
+const INSTRUMENTAL_GAP_MS: u64 = 5_000;
 
 #[cfg(windows)]
 const CLI_EXE: &str = "whisper-cli.exe";
@@ -104,12 +106,12 @@ async fn download_bytes_cancellable(
         http.get(url).header("User-Agent", ua).send(),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("bağlantı zaman aşımı"))??
+    .map_err(|_| anyhow::anyhow!(crate::tr!("stt-connect-timeout")))??
     .error_for_status()?;
     let mut buf = Vec::new();
     while let Some(chunk) = tokio::time::timeout(Duration::from_secs(30), resp.chunk())
         .await
-        .map_err(|_| anyhow::anyhow!("veri akışı zaman aşımı"))??
+        .map_err(|_| anyhow::anyhow!(crate::tr!("stt-stream-timeout")))??
     {
         anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
         buf.extend_from_slice(&chunk);
@@ -151,12 +153,12 @@ async fn download_yt_stream_ranged(
                     http.get(&ranged).header("User-Agent", innertube::UA).send(),
                 )
                 .await
-                .map_err(|_| anyhow::anyhow!("ses parçası bağlantı zaman aşımı"))??
+                .map_err(|_| anyhow::anyhow!(crate::tr!("stt-audio-connect-timeout")))??
                 .error_for_status()?;
                 let mut part = Vec::with_capacity((end - pos + 1) as usize);
                 while let Some(chunk) = tokio::time::timeout(Duration::from_secs(25), resp.chunk())
                     .await
-                    .map_err(|_| anyhow::anyhow!("ses parçası okuma zaman aşımı"))??
+                    .map_err(|_| anyhow::anyhow!(crate::tr!("stt-audio-read-timeout")))??
                 {
                     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
                     part.extend_from_slice(&chunk);
@@ -179,7 +181,7 @@ async fn download_yt_stream_ranged(
                 Ok(_) => {
                     tries += 1;
                     if tries >= 3 {
-                        anyhow::bail!("ses parçası boş döndü");
+                        anyhow::bail!(crate::tr!("stt-audio-empty"));
                     }
                 }
                 Err(e) => {
@@ -216,8 +218,8 @@ async fn ensure_whisper_ready(
     let model = dir.join(MODEL_FILE);
 
     if !cli.is_file() {
-        anyhow::ensure!(cfg!(all(windows, target_arch = "x86_64")), "Otomatik Whisper kurulumu şu an Windows x64 için destekleniyor.");
-        on_status("AI altyazı motoru indiriliyor (whisper-cli)...");
+        anyhow::ensure!(cfg!(all(windows, target_arch = "x86_64")), crate::tr!("stt-win64-only"));
+        on_status(crate::tr!("stt-downloading-cli"));
         let zip_url = resolve_zip_url(http).await;
         let zip_bytes = download_bytes_cancellable(http, &zip_url, "ytm-rs", cancel).await?;
         let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))?;
@@ -240,17 +242,17 @@ async fn ensure_whisper_ready(
                 let _ = std::fs::rename(&tmp, &target);
             }
         }
-        anyhow::ensure!(cli.is_file(), "whisper-cli.exe arşivden çıkarılamadı");
+        anyhow::ensure!(cli.is_file(), crate::tr!("stt-extract-failed"));
     }
 
     if !model.is_file() {
-        on_status("Whisper Türkçe/Çoklu Dil modeli indiriliyor (~142 MB)...");
+        on_status(crate::tr!("stt-downloading-model"));
         let mut resp = tokio::time::timeout(
             Duration::from_secs(30),
             http.get(MODEL_URL).header("User-Agent", "ytm-rs").send(),
         )
         .await
-        .map_err(|_| anyhow::anyhow!("model bağlantı zaman aşımı"))??
+        .map_err(|_| anyhow::anyhow!(crate::tr!("stt-model-connect-timeout")))??
         .error_for_status()?;
         let tmp = model.with_extension("part");
         let mut out = std::fs::File::create(&tmp)?;
@@ -259,7 +261,7 @@ async fn ensure_whisper_ready(
         let mut last_pct = 0u64;
         while let Some(chunk) = tokio::time::timeout(Duration::from_secs(30), resp.chunk())
             .await
-            .map_err(|_| anyhow::anyhow!("model indirme zaman aşımı"))??
+            .map_err(|_| anyhow::anyhow!(crate::tr!("stt-model-download-timeout")))??
         {
             if cancel.load(Ordering::Relaxed) {
                 drop(out);
@@ -359,7 +361,7 @@ fn decode_bytes_to_16k(bytes: Vec<u8>, opus: bool) -> anyhow::Result<Vec<i16>> {
             .tracks()
             .iter()
             .find(|t| t.codec_params.codec == CODEC_TYPE_OPUS)
-            .ok_or_else(|| anyhow::anyhow!("Opus ses izi bulunamadı"))?;
+            .ok_or_else(|| anyhow::anyhow!(crate::tr!("stt-opus-not-found")))?;
         let head = track.codec_params.extra_data.as_deref().unwrap_or_default();
         let channels = head.get(9).map_or(2, |&c| c as usize).clamp(1, 2);
         let track_id = track.id;
@@ -461,7 +463,7 @@ where
     F: FnMut(Option<String>, Option<Vec<YtCaptionCue>>) + Send,
 {
     if let Some(cached) = load_cached(data_dir, video_id) {
-        on_progress(Some("AI Türkçe altyazı (önbellekten yüklendi)".to_owned()), Some(cached.clone()));
+        on_progress(Some(crate::tr!("stt-captions-cached").to_owned()), Some(cached.clone()));
         return Ok(cached);
     }
 
@@ -470,21 +472,21 @@ where
     })
     .await?;
 
-    on_progress(Some("Video sesi indiriliyor...".to_owned()), None);
+    on_progress(Some(crate::tr!("stt-downloading-audio").to_owned()), None);
     let stream = match innertube::audio_stream(http, video_id, visitor_data, Want::Aac).await {
         Ok(s) => s,
         Err(_) => innertube::audio_stream(http, video_id, visitor_data, Want::Play).await?,
     };
     let bytes = download_yt_stream_ranged(http, &stream.url, stream.size, &cancel, &mut |pct| {
-        on_progress(Some(format!("Video sesi indiriliyor (%{pct})...")), None);
+        on_progress(Some(crate::tr!("stt-downloading-audio-pct", pct = pct)), None);
     })
     .await?;
     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
 
-    on_progress(Some("Ses çözümleniyor...".to_owned()), None);
+    on_progress(Some(crate::tr!("stt-decoding-audio").to_owned()), None);
     let opus = stream.opus;
     let pcm = tokio::task::spawn_blocking(move || decode_bytes_to_16k(bytes, opus)).await??;
-    anyhow::ensure!(!pcm.is_empty(), "Ses verisi boş");
+    anyhow::ensure!(!pcm.is_empty(), crate::tr!("stt-audio-data-empty"));
     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
 
     let chunk_len = CHUNK_SECS * TARGET_RATE as usize;
@@ -513,7 +515,7 @@ where
 
         write_wav_16k(&wav_path, &pcm[s_idx..e_idx])?;
         let pct = ((done_idx + 1) * 100 / order.len().max(1)).min(99);
-        on_progress(Some(format!("AI Türkçe altyazı oluşturuluyor (%{pct})...")), None);
+        on_progress(Some(crate::tr!("stt-generating-captions-pct", pct = pct)), None);
 
         let cli_run = cli.clone();
         let model_run = model.clone();
@@ -562,12 +564,252 @@ where
         if !translated.is_empty() {
             all_cues.extend(translated);
             all_cues.sort_by_key(|c| c.start_ms);
-            on_progress(Some(format!("AI Türkçe altyazı oluşturuluyor (%{pct})...")), Some(all_cues.clone()));
+            on_progress(Some(crate::tr!("stt-generating-captions-pct", pct = pct)), Some(all_cues.clone()));
         }
     }
 
     save_cached(data_dir, video_id, &all_cues);
     Ok(all_cues)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedMusicLyrics {
+    lang: Option<String>,
+    cues: Vec<YtCaptionCue>,
+}
+
+fn music_cache_path(data_dir: &Path, video_id: &str) -> PathBuf {
+    let safe: String = video_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
+        .collect();
+    data_dir.join("ai_music_lyrics").join(format!("{safe}.json"))
+}
+
+pub fn load_music_cached(data_dir: &Path, video_id: &str) -> Option<(Option<String>, Vec<YtCaptionCue>)> {
+    let bytes = std::fs::read(music_cache_path(data_dir, video_id)).ok()?;
+    let cached: CachedMusicLyrics = serde_json::from_slice(&bytes).ok()?;
+    Some((cached.lang, cached.cues))
+}
+
+pub fn save_music_cached(data_dir: &Path, video_id: &str, lang: Option<&str>, cues: &[YtCaptionCue]) {
+    let path = music_cache_path(data_dir, video_id);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let payload = CachedMusicLyrics { lang: lang.map(str::to_owned), cues: cues.to_vec() };
+    let _ = std::fs::write(path, serde_json::to_vec(&payload).unwrap_or_default());
+}
+
+#[derive(Clone, Debug)]
+pub struct MusicAiProgress {
+    pub status: String,
+    pub cues: Vec<YtCaptionCue>,
+    pub lang: Option<String>,
+    pub ready_until_ms: u64,
+    pub chunk_idx: usize,
+}
+
+/// Convert Whisper cues to synced `crate::lyrics::Lyrics` (original language, no translation),
+/// inserting instrumental gaps whenever two cues are separated by >5s.
+pub fn cues_to_lyrics(cues: &[YtCaptionCue], lang: Option<String>) -> crate::lyrics::Lyrics {
+    use crate::lyrics::{Line, Lyrics, Provider, Sync};
+
+    let mut lines: Vec<Line> = Vec::with_capacity(cues.len() + 4);
+    for (i, cue) in cues.iter().enumerate() {
+        let txt = cue.text.trim();
+        if txt.is_empty() {
+            continue;
+        }
+        let start = cue.start_ms.min(i32::MAX as u64) as i32;
+        let end_u = cue.end_ms.max(cue.start_ms + 500);
+        let dur = (end_u - cue.start_ms).min(i32::MAX as u64) as i32;
+        lines.push(Line {
+            start,
+            dur,
+            text: txt.to_owned(),
+            ..Default::default()
+        });
+        if let Some(next) = cues.get(i + 1)
+            && next.start_ms > end_u + INSTRUMENTAL_GAP_MS
+        {
+            lines.push(Line {
+                start: end_u.min(i32::MAX as u64) as i32,
+                dur: (next.start_ms - end_u).min(i32::MAX as u64) as i32,
+                instrumental: true,
+                ..Default::default()
+            });
+        }
+    }
+    Lyrics {
+        lines,
+        sync: Sync::Line,
+        provider: Provider::AiWhisper,
+        language: lang,
+        songwriters: Vec::new(),
+        unison: None,
+    }
+}
+
+/// Format Whisper cues as standard LRC lines for ErlikLyrics `/captions` bridge,
+/// clearing long instrumental gaps with blank timestamp lines.
+pub fn cues_to_lrc(cues: &[YtCaptionCue]) -> String {
+    let mut out = String::new();
+    let fmt_ts = |ms: u64| {
+        let mins = ms / 60_000;
+        let secs = (ms % 60_000) / 1000;
+        let cs = (ms % 1000) / 10;
+        format!("[{mins:02}:{secs:02}.{cs:02}]")
+    };
+    for (i, cue) in cues.iter().enumerate() {
+        let txt = cue.text.trim();
+        if txt.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&fmt_ts(cue.start_ms));
+        out.push(' ');
+        out.push_str(txt);
+        let end_u = cue.end_ms.max(cue.start_ms + 500);
+        if let Some(next) = cues.get(i + 1)
+            && next.start_ms > end_u + INSTRUMENTAL_GAP_MS
+        {
+            out.push('\n');
+            out.push_str(&fmt_ts(end_u));
+        }
+    }
+    out
+}
+
+/// Transcribe an ErlikMusic song sequentially in 30s chunks using Whisper `-l auto`
+/// (original language preserved, no translation) so playback can advance strictly behind
+/// the transcribed frontier (`ready_until_ms`).
+pub async fn generate_music_ai_lyrics<F>(
+    http: &reqwest::Client,
+    data_dir: &Path,
+    video_id: &str,
+    visitor_data: &str,
+    cancel: Arc<AtomicBool>,
+    mut on_chunk: F,
+) -> anyhow::Result<(Option<String>, Vec<YtCaptionCue>)>
+where
+    F: FnMut(MusicAiProgress) + Send,
+{
+    if let Some((lang, cached)) = load_music_cached(data_dir, video_id)
+        && !cached.is_empty()
+    {
+        on_chunk(MusicAiProgress {
+            status: crate::tr!("yt-ai-lyrics-cached").to_owned(),
+            cues: cached.clone(),
+            lang: lang.clone(),
+            ready_until_ms: u64::MAX,
+            chunk_idx: 0,
+        });
+        return Ok((lang, cached));
+    }
+
+    let (cli, model) = ensure_whisper_ready(http, data_dir, &cancel, &mut |msg| {
+        log::info!("music whisper setup ({video_id}): {msg}");
+    })
+    .await?;
+
+    let stream = match innertube::audio_stream(http, video_id, visitor_data, Want::Aac).await {
+        Ok(s) => s,
+        Err(_) => innertube::audio_stream(http, video_id, visitor_data, Want::Play).await?,
+    };
+    let bytes = download_yt_stream_ranged(http, &stream.url, stream.size, &cancel, &mut |_| {}).await?;
+    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+
+    let opus = stream.opus;
+    let pcm = tokio::task::spawn_blocking(move || decode_bytes_to_16k(bytes, opus)).await??;
+    anyhow::ensure!(!pcm.is_empty(), crate::tr!("stt-audio-data-empty"));
+    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+
+    let total_ms = (pcm.len() as u64 * 1000) / TARGET_RATE as u64;
+    let chunk_len = MUSIC_CHUNK_SECS * TARGET_RATE as usize;
+    let total_chunks = pcm.len().div_ceil(chunk_len).max(1);
+
+    let tmp_dir = data_dir.join("whisper").join("tmp");
+    std::fs::create_dir_all(&tmp_dir)?;
+    let mut all_cues: Vec<YtCaptionCue> = Vec::new();
+    let mut detected_lang: Option<String> = None;
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 6));
+
+    for chunk_idx in 0..total_chunks {
+        if cancel.load(Ordering::Relaxed) {
+            anyhow::bail!("cancelled");
+        }
+        let s_idx = chunk_idx * chunk_len;
+        let e_idx = (s_idx + chunk_len).min(pcm.len());
+        let offset_ms = (chunk_idx as u64) * (MUSIC_CHUNK_SECS as u64) * 1000;
+        let wav_path = tmp_dir.join(format!("music_{video_id}_{chunk_idx}.wav"));
+        let out_prefix = tmp_dir.join(format!("music_{video_id}_{chunk_idx}"));
+        let out_json = tmp_dir.join(format!("music_{video_id}_{chunk_idx}.json"));
+
+        write_wav_16k(&wav_path, &pcm[s_idx..e_idx])?;
+
+        let cli_run = cli.clone();
+        let model_run = model.clone();
+        let wav_run = wav_path.clone();
+        let pref_run = out_prefix.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(&cli_run);
+            cmd.args([
+                "-m",
+                &model_run.to_string_lossy(),
+                "-l",
+                "auto",
+                "-t",
+                &threads.to_string(),
+                "-np",
+                "-oj",
+                "-of",
+                &pref_run.to_string_lossy(),
+                &wav_run.to_string_lossy(),
+            ]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            cmd.output()
+        })
+        .await??;
+
+        let json_str = std::fs::read_to_string(&out_json).unwrap_or_default();
+        let _ = std::fs::remove_file(&wav_path);
+        let _ = std::fs::remove_file(&out_json);
+        if !res.status.success() && json_str.is_empty() {
+            log::warn!("music whisper chunk {chunk_idx} exited with {}", res.status);
+        } else {
+            let (lang, chunk_cues) = parse_whisper_json(&json_str, offset_ms);
+            if detected_lang.is_none() && lang.as_deref().is_some_and(|l| !l.is_empty()) {
+                detected_lang = lang;
+            }
+            if !chunk_cues.is_empty() {
+                all_cues.extend(chunk_cues);
+                all_cues.sort_by_key(|c| c.start_ms);
+            }
+        }
+
+        let chunk_end_ms = (((chunk_idx + 1) as u64) * (MUSIC_CHUNK_SECS as u64) * 1000).min(total_ms);
+        let ready_until_ms = if chunk_idx + 1 >= total_chunks { u64::MAX } else { chunk_end_ms };
+        let pct = ((chunk_idx + 1) * 100 / total_chunks).min(100);
+        on_chunk(MusicAiProgress {
+            status: crate::tr!("stt-generating-lyrics-pct", done = chunk_idx + 1, total = total_chunks, pct = pct),
+            cues: all_cues.clone(),
+            lang: detected_lang.clone(),
+            ready_until_ms,
+            chunk_idx,
+        });
+    }
+
+    if !all_cues.is_empty() {
+        save_music_cached(data_dir, video_id, detected_lang.as_deref(), &all_cues);
+    }
+    Ok((detected_lang, all_cues))
 }
 
 #[cfg(test)]
@@ -630,5 +872,36 @@ mod tests {
             append_range_param("https://example.com/audio", 1024, 2047),
             "https://example.com/audio?range=1024-2047"
         );
+    }
+
+    #[test]
+    fn formats_music_ai_cues_to_lrc_and_lyrics() {
+        let cues = vec![
+            YtCaptionCue { start_ms: 1500, end_ms: 3500, text: "First line".into() },
+            YtCaptionCue { start_ms: 12000, end_ms: 14500, text: "After gap".into() },
+        ];
+        let lrc = cues_to_lrc(&cues);
+        assert!(lrc.contains("[00:01.50] First line"));
+        assert!(lrc.contains("[00:03.50]\n[00:12.00] After gap"));
+
+        let lyr = cues_to_lyrics(&cues, Some("en".into()));
+        assert_eq!(lyr.provider, crate::lyrics::Provider::AiWhisper);
+        assert_eq!(lyr.sync, crate::lyrics::Sync::Line);
+        assert_eq!(lyr.language.as_deref(), Some("en"));
+        assert_eq!(lyr.lines.len(), 3);
+        assert!(lyr.lines[1].instrumental);
+    }
+
+    #[test]
+    fn music_ai_cache_roundtrip() {
+        let dir = std::env::temp_dir().join("erlik_music_ai_cache_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let cues = vec![YtCaptionCue { start_ms: 500, end_ms: 2000, text: "Hello".into() }];
+        save_music_cached(&dir, "vid123", Some("en"), &cues);
+        let (lang, loaded) = load_music_cached(&dir, "vid123").expect("cache hit");
+        assert_eq!(lang.as_deref(), Some("en"));
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].text, "Hello");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

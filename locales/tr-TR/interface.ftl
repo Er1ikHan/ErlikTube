@@ -92,3 +92,27 @@ ui-custom-order = Özel sipariş
 ui-newest-first = Önce en yeni
 ui-oldest-first = Önce en eski
 ui-recent = En Son
+
+## Tamamlanan Türkçe Çeviriler
+ui-play-all = Tümünü oynat
+ui-resume = Devam et
+ui-resume-from = { $title } üzerinden devam et
+ui-duration-seconds = { $seconds } sn
+ui-duration-minutes = { $minutes } dk
+ui-duration-minutes-seconds = { $minutes } dk, { $seconds } sn
+ui-duration-hours = { $hours } sa
+ui-duration-hours-minutes = { $hours } sa, { $minutes } dk
+ui-duration-days =
+    { $days ->
+        [one] 1 gün
+       *[other] { $days } gün
+    }
+ui-duration-days-hours =
+    { $days ->
+        [one] 1 gün
+       *[other] { $days } gün
+    }, { $hours } sa
+ui-hide-song = Şarkıyı gizle
+ui-unhide-song = Şarkıyı göster
+ui-export-playlist = Dışa aktar
+ui-preview-album-cover = Albüm kapağını önizle

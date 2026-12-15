@@ -1008,6 +1008,8 @@ pub struct App {
     lyrics_extras_gen: u64,
     /// When the playing song's lyrics are asked for (`ask_lyrics`).
     lyrics_ask: lyrics_ask::LyricsAsk,
+    /// Live status banner when Whisper AI is transcribing synced lyrics for the active song.
+    music_ai_status: Option<(String, String)>,
     show_roman: bool,
     show_trans: bool,
     /// Lines move on quickly, the extension's way, whatever the theme's timing.
@@ -1610,6 +1612,7 @@ impl App {
             extras_asked: None,
             lyrics_extras_gen: 0,
             lyrics_ask: Default::default(),
+            music_ai_status: None,
             show_roman: get("show_roman").is_none_or(|v| v == "1"),
             show_trans: get("show_trans").is_none_or(|v| v == "1"),
             quick_lyric_scroll: get("quick_lyric_scroll").is_some_and(|v| v == "1"),
@@ -1806,7 +1809,11 @@ impl App {
             let incoming = match (self.app_mode, mode) {
                 (AppMode::Music, AppMode::YouTube) => {
                     self.music_queue = Some(outgoing);
-                    self.yt_queue.take()
+                    self.yt_queue = None;
+                    if self.mini.active() {
+                        self.mini.request(false);
+                    }
+                    None
                 }
                 (AppMode::YouTube, AppMode::Music) => {
                     self.yt_queue = Some(outgoing);
@@ -1834,6 +1841,8 @@ impl App {
         self.suggest_round += 1;
         match mode {
             AppMode::YouTube => {
+                self.backend.cancel_music_ai_lyrics();
+                self.music_ai_status = None;
                 if let Some(m) = &mut self.media {
                     m.set_enabled(false);
                 }
@@ -3400,9 +3409,8 @@ impl eframe::App for App {
 
 const SESSION_KEY: &str = "session";
 
-/// The heights offered for music videos. Decoding is on the CPU: 720p is easy, 1080p takes
-/// about three times as much.
-const VIDEO_QUALITIES: [u32; 4] = [1080, 720, 480, 360];
+/// The heights offered for video playback, from 8K down to 360p (2K/4K/8K decoded via Windows Media Foundation).
+const VIDEO_QUALITIES: [u32; 7] = [4320, 2160, 1440, 1080, 720, 480, 360];
 
 /// The pointer moving wakes a frame per event, up to the monitor's rate, and each of those
 /// asks for more: frames wait for 60 fps unless the listener is doing something that wants

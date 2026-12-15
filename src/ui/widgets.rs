@@ -1549,13 +1549,13 @@ pub fn song_menu(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, remov
 /// The song menu's items, for menus that add their own (now playing's options).
 pub fn song_actions(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, remove: Option<&PlaylistRemove>, queued: Option<usize>, acts: &mut Vec<Action>) {
     if is_youtube_mode(ui.ctx()) {
-        if menu_row(ui, Some(icon::HEART), if liked { "Beğeniyi kaldır" } else { "Videoyu beğen" }, true, liked.then_some(t)) {
+        if menu_row(ui, Some(icon::HEART), if liked { crate::tr!("yt-unlike-video") } else { crate::tr!("yt-like-video") }, true, liked.then_some(t)) {
             acts.push(Action::Like(t.clone(), !liked));
         }
-        if menu_action(ui, Some(icon::THUMBS_DOWN), "Videoyu beğenmedim") {
+        if menu_action(ui, Some(icon::THUMBS_DOWN), crate::tr!("ui-dislike-song")) {
             acts.push(Action::Dislike(t.clone()));
         }
-        if menu_action(ui, Some(icon::HISTORY), "Daha Sonra İzle'ye Kaydet") {
+        if menu_action(ui, Some(icon::HISTORY), crate::tr!("yt-save-to-watch-later")) {
             acts.push(Action::YtWatchLater(t.id.clone()));
         }
         if menu_action(ui, Some(icon::LIST_PLUS), crate::tr!("ui-add-playlist")) {
@@ -1564,10 +1564,10 @@ pub fn song_actions(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, re
         if menu_action(ui, Some(icon::COPY), crate::tr!("ui-copy-link")) {
             acts.push(Action::Share(Target::Song(t.clone())));
         }
-        if menu_action(ui, Some(icon::LINK), "Tarayıcıda aç") {
+        if menu_action(ui, Some(icon::LINK), crate::tr!("yt-open-in-browser")) {
             ui.ctx().open_url(egui::OpenUrl::new_tab(format!("https://www.youtube.com/watch?v={}", t.id)));
         }
-        if menu_action(ui, Some(icon::DOWNLOAD), "Videoyu İndir (MP4)") {
+        if menu_action(ui, Some(icon::DOWNLOAD), crate::tr!("yt-download-video-mp4")) {
             acts.push(Action::YtDownloadVideo(t.clone()));
         }
         match crate::downloads::file_for(t) {
@@ -1580,7 +1580,7 @@ pub fn song_actions(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, re
                 }
             }
             None => {
-                if menu_action(ui, Some(icon::HEADPHONES), "Sesi İndir") {
+                if menu_action(ui, Some(icon::HEADPHONES), crate::tr!("yt-download-audio")) {
                     acts.push(Action::Download(t.clone()));
                 }
             }
@@ -1606,7 +1606,7 @@ pub fn song_actions(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, re
         }
         if let Some(cid) = t.first_artist_id().filter(|id| id.starts_with("UC")) {
             menu_divider(ui);
-            if menu_action(ui, Some(icon::USER), "Kanala git") {
+            if menu_action(ui, Some(icon::USER), crate::tr!("yt-go-to-channel")) {
                 acts.push(Action::Go(super::Page::YtChannel(cid.to_owned())));
             }
         }

@@ -310,11 +310,14 @@ impl App {
                     && *id == video_id
                     && max_height == self.video_quality
                 {
-                    let none = stream.is_none();
-                    *player = stream.map(|s| crate::video::Player::start(s, self.backend.http(), self.audio.status.clone()));
-                    if none {
-                        // Not the picture from before a change of quality, frozen.
+                    if let Some(s) = stream {
+                        self.yt_state.available_qualities = s.available_heights.clone();
+                        self.yt_state.video_failed_id = None;
+                        *player = Some(crate::video::Player::start(s, self.backend.http(), self.audio.status.clone()));
+                    } else {
+                        self.video = None;
                         self.video_frame = None;
+                        self.yt_state.video_failed_id = Some(video_id);
                         self.toast(crate::tr!("status-video-unavailable"));
                     }
                 }
@@ -528,8 +531,20 @@ impl App {
                         available.iter().map(|p| p.key()).collect::<Vec<_>>().join(", "),
                         missing.join(", ")
                     );
-                    self.lyrics = Some((video_id, lyrics));
+                    let has_synced = lyrics.has_synced();
+                    self.lyrics = Some((video_id.clone(), lyrics));
                     self.lyrics_custom = custom;
+                    if self.app_mode == super::AppMode::Music
+                        && !custom
+                        && !has_synced
+                        && self.backend.erlik_lyrics_alive()
+                        && let Some(track) = self.playing_track().filter(|t| t.id == video_id).cloned()
+                    {
+                        self.backend.request(crate::backend::Req::MusicAiLyrics {
+                            track,
+                            generation: self.generation,
+                        });
+                    }
                 }
             }
             Resp::ManualLyricsSearch { video_id, generation, results } => {
@@ -966,6 +981,9 @@ impl App {
             Resp::Account { name, photo } => {
                 self.account_name = name.or(self.account_name.take());
                 self.account_avatar = photo.or(self.account_avatar.take());
+                if self.logged_in && self.yt_state.my_channel_id.is_none() {
+                    self.backend.request(Req::YtMyChannel);
+                }
             }
             Resp::Channels(c) => self.channels = Some(c),
             Resp::SwitchedChannel { page_id, epoch, error } => {
@@ -973,12 +991,16 @@ impl App {
                 match error {
                     Some(e) => self.toast(e),
                     None => {
+                        let on_own_channel = matches!(&self.page, Page::YtChannel(id) if self.yt_state.my_channel_id.as_deref() == Some(id.as_str()));
                         // Everything reloads as after signing in, but it's the same sign-in
                         // with the same channels: only which one is used changed.
                         let channels = self.channels.take().map(|c| crate::backend::Channels { current: page_id, epoch, ..c });
                         let asked = self.channels_asked;
                         self.on_resp(Resp::LoggedIn(true), now);
                         (self.channels, self.channels_asked) = (channels, asked);
+                        if on_own_channel {
+                            self.yt_state.open_my_channel_pending = true;
+                        }
                         self.toast(crate::tr!("status-switched-channel", name = name.as_str()));
                     }
                 }
@@ -1021,7 +1043,7 @@ impl App {
                         } else {
                             self.yt_state.home = Some(feed);
                             if refreshed {
-                                self.toast("Ana sayfa yenilendi");
+                                self.toast(crate::tr!("yt-home-refreshed"));
                             }
                         }
                         self.yt_state.home_error = None;
@@ -1254,15 +1276,58 @@ impl App {
                     self.yt_state.cc_ai_status = status;
                 }
             }
+            Resp::MusicAiLyricsStatus { video_id, status, lyrics, done } => {
+                if self.playing_id() != Some(video_id.as_str()) {
+                    return;
+                }
+                if let Some(ai_lyr) = lyrics {
+                    match &mut self.lyrics {
+                        Some((id, set)) if *id == video_id => {
+                            if let Some(slot) = set.sources.iter_mut().find(|l| l.provider == crate::lyrics::Provider::AiWhisper) {
+                                *slot = ai_lyr;
+                            } else {
+                                set.sources.push(ai_lyr);
+                            }
+                            set.incomplete = false;
+                        }
+                        _ => {
+                            self.lyrics = Some((
+                                video_id.clone(),
+                                crate::lyrics::LyricsSet { sources: vec![ai_lyr], incomplete: false },
+                            ));
+                        }
+                    }
+                }
+                if done {
+                    self.music_ai_status = None;
+                    if let Some(msg) = status {
+                        self.toast(msg);
+                    }
+                } else if let Some(msg) = status {
+                    self.music_ai_status = Some((video_id, msg));
+                }
+            }
             Resp::YtWatchLaterAdded { res } => {
                 match res {
-                    Ok(()) => self.toast("Daha Sonra İzle'ye eklendi"),
-                    Err(e) => self.toast(format!("Daha Sonra İzle hatası: {e}")),
+                    Ok(()) => self.toast(crate::tr!("yt-watch-later-added")),
+                    Err(e) => self.toast(crate::tr!("yt-watch-later-error", error = e.as_str())),
                 }
             }
             Resp::YtVideoDownloaded { title, path } => {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or(&title);
-                self.toast(format!("MP4 indirildi: {name}"));
+                self.toast(crate::tr!("yt-downloaded-mp4", name = name));
+            }
+            Resp::YtMyChannel(id) => {
+                self.yt_state.my_channel_id = id.clone();
+                if std::mem::take(&mut self.yt_state.open_my_channel_pending) {
+                    match id {
+                        Some(cid) => {
+                            self.yt_state.channel = None;
+                            self.go(Page::YtChannel(cid));
+                        }
+                        None => self.toast(crate::tr!("yt-no-channel-for-account")),
+                    }
+                }
             }
         }
     }
@@ -1579,6 +1644,8 @@ impl App {
         self.suggest_due = Some(now);
         self.account_name = None;
         self.account_avatar = None;
+        self.yt_state.my_channel_id = None;
+        self.yt_state.channel = None;
         self.sidebar_cache = None;
         self.library = None;
         self.history = None;
@@ -1625,6 +1692,7 @@ impl App {
             self.request_library();
             self.request_liked(false);
             self.backend.request(Req::Account);
+            self.backend.request(Req::YtMyChannel);
         }
         self.toast(if v { crate::tr!("status-signed-in") } else { crate::tr!("status-signed-out") });
     }

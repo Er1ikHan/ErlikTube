@@ -68,9 +68,13 @@ impl App {
             .or_else(|| self.lyrics_custom.then(|| set.sources.first()).flatten())
     }
 
-    /// Lyrics have loaded, and no enabled source has any.
+    /// Lyrics have loaded, and no enabled source or active Whisper AI job has any.
     pub(super) fn no_lyrics(&self) -> bool {
-        self.lyrics.is_some() && self.lyric_choice().is_none()
+        let ai_active = self
+            .music_ai_status
+            .as_ref()
+            .is_some_and(|(id, _)| Some(id.as_str()) == self.playing_id());
+        self.lyrics.is_some() && self.lyric_choice().is_none() && !ai_active
     }
 
     /// Ask for romanization/translation of the shown source once, when they're switched on
@@ -373,6 +377,18 @@ impl App {
         if self.hide_explicit && track.explicit {
             return;
         }
+        if self.app_mode == super::AppMode::YouTube {
+            let mut mq = super::queue::Queue::new(self.queue.repeat);
+            mq.adopt(s.queue, s.index, s.unshuffled);
+            mq.restore_mixed(s.mixed);
+            self.music_queue = Some(super::ModeQueue {
+                queue: mq,
+                source: None,
+                list: s.list,
+            });
+            self.listened_at = s.listened_at;
+            return;
+        }
         self.queue.adopt(s.queue, s.index, s.unshuffled);
         self.queue_list = s.list;
         self.queue.restore_mixed(s.mixed);
@@ -480,7 +496,9 @@ impl App {
                 if self.buffering {
                     let at = self.audio.status.position();
                     self.generation += 1;
-                    self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
+                    self.backend.cancel_music_ai_lyrics();
+        self.music_ai_status = None;
+        self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
                     self.audio.send(AudioCmd::Stop);
                     self.seek_drag = None;
                     self.resume_counts = at.is_zero();
@@ -732,6 +750,8 @@ impl App {
         {
             *g = self.generation;
         }
+        self.backend.cancel_music_ai_lyrics();
+        self.music_ai_status = None;
         self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
         let shown = carried.clone().unwrap_or_else(|| track.clone());
         self.audio.status.duration_ms.store(shown.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
@@ -762,6 +782,15 @@ impl App {
         }
         if self.app_mode == super::AppMode::YouTube {
             super::youtube::prepare_captions_for(self, &track.id);
+            if !self.yt_state.audio_only {
+                self.yt_state.video_failed_id = None;
+                self.yt_state.available_qualities.clear();
+                self.video = Some((track.id.clone(), None));
+                self.video_frame = None;
+                self.video_content = None;
+                self.glow = None;
+                self.backend.request(Req::VideoStream { video_id: track.id.clone(), max_height: self.video_quality });
+            }
             if matches!(&self.page, super::Page::YtWatch(cur) if cur != &track.id) {
                 self.page = super::Page::YtWatch(track.id.clone());
                 self.yt_state.watch_id = track.id.clone();
@@ -869,7 +898,12 @@ impl App {
         if playing && !heard && self.lyrics_ask.waiting() {
             ctx.request_repaint_after(super::lyrics_ask::STALLED);
         }
-        let seen = super::lyrics_ask::Seen { on_screen: self.lyrics_on_screen(), hidden: self.window_hidden, playing: heard };
+        let erlik_bridge = self.app_mode == super::AppMode::Music && self.backend.erlik_lyrics_alive();
+        let seen = super::lyrics_ask::Seen {
+            on_screen: self.lyrics_on_screen() || erlik_bridge,
+            hidden: self.window_hidden && !erlik_bridge,
+            playing: heard,
+        };
         match self.lyrics_ask.poll(now, seen) {
             super::lyrics_ask::Due::Now(track) => {
                 log::debug!("lyrics: asking for {} (on screen: {}, playing: {})", track.id, seen.on_screen, seen.playing);
@@ -937,10 +971,23 @@ impl App {
     pub(super) fn stop_audio_only(&mut self) {
         self.audio.send(crate::audio::AudioCmd::Stop);
         self.generation = self.alloc_generation();
+        self.backend.cancel_music_ai_lyrics();
+        self.music_ai_status = None;
         self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
+        self.audio.status.playing.store(false, Ordering::Relaxed);
+        self.audio.status.position_ms.store(0, Ordering::Relaxed);
+        self.audio.status.duration_ms.store(0, Ordering::Relaxed);
         self.buffering = false;
         self.resume_at = None;
         self.resume_on_open_pending = false;
+        self.offline_play_pending = None;
+        self.lyrics = None;
+        self.lyrics_custom = false;
+        self.lyrics_extras = None;
+        self.extras_asked = None;
+        self.art_key = None;
+        self.art_uncovered = false;
+        self.cover_clip = None;
         self.playing_as = None;
         self.left_from = None;
         self.ended = false;
@@ -953,6 +1000,8 @@ impl App {
         self.video_frame = None;
         self.glow = None;
         self.pip_popup_open = false;
+        self.yt_state.video_failed_id = None;
+        self.yt_state.available_qualities.clear();
         self.speed = 1.0;
         if let Some(d) = &self.discord {
             d.set(None);
@@ -1054,6 +1103,8 @@ impl App {
     /// Stop an already-started gapless track that has no queue slot to advance into.
     fn stop_untracked_gapless(&mut self) {
         self.generation = self.alloc_generation();
+        self.backend.cancel_music_ai_lyrics();
+        self.music_ai_status = None;
         self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
         self.audio.send(AudioCmd::Stop);
         if !self.jam.guest() {
@@ -1344,7 +1395,9 @@ impl App {
             self.left_from = None;
             self.clear_staged();
             self.generation = self.alloc_generation();
-            self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
+            self.backend.cancel_music_ai_lyrics();
+        self.music_ai_status = None;
+        self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
             self.audio.send(AudioCmd::Stop);
             self.buffering = false;
             self.seek_drag = None;

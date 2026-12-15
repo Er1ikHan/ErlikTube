@@ -60,6 +60,7 @@ pub enum Provider {
     LegatoSynced,
     NeteaseSynced,
     OriginalRetimed,
+    AiWhisper,
     UnisonPlain,
     LrclibPlain,
     NeteasePlain,
@@ -120,6 +121,7 @@ impl Provider {
             Provider::LegatoSynced => "legato-synced",
             Provider::NeteaseSynced => "netease-synced",
             Provider::OriginalRetimed => "original-retimed",
+            Provider::AiWhisper => "ai-whisper",
             Provider::UnisonPlain => "unison-plain",
             Provider::LrclibPlain => "lrclib-plain",
             Provider::NeteasePlain => "netease-plain",
@@ -161,6 +163,7 @@ impl Provider {
             Provider::LegatoSynced => "KuGou (Legato)",
             Provider::NeteaseWord | Provider::NeteaseSynced | Provider::NeteasePlain => "NetEase Cloud Music",
             Provider::OriginalRetimed => crate::tr!("player-lyrics-original-retimed"),
+            Provider::AiWhisper => "Whisper AI",
             Provider::YoutubePlain => "YouTube Music",
             Provider::MusixmatchSaved => "Musixmatch",
             Provider::LocalSynced | Provider::LocalPlain => crate::tr!("lyrics-source-local-file"),
@@ -187,6 +190,7 @@ impl Provider {
             | Provider::LegatoSynced
             | Provider::NeteaseSynced
             | Provider::OriginalRetimed
+            | Provider::AiWhisper
             | Provider::MusixmatchSaved
             | Provider::LocalSynced => SyncKind::Line,
             Provider::UnisonPlain
@@ -326,6 +330,14 @@ impl LyricsSet {
         self.sources.iter().find(|l| l.provider == p)
     }
 
+    /// True if at least one time-synced source with non-empty sung lines exists.
+    pub fn has_synced(&self) -> bool {
+        self.sources.iter().any(|l| {
+            l.sync != Sync::None
+                && l.lines.iter().any(|ln| !ln.instrumental && !ln.text.trim().is_empty())
+        })
+    }
+
     /// Unison lyrics saved before they carried its credit get one crediting Unison alone,
     /// linked to `video_id`'s page there: who submitted them comes with the next fresh look.
     pub fn credit_unison(&mut self, video_id: &str) {
@@ -343,10 +355,19 @@ pub fn usable(l: &Lyrics) -> bool {
 /// Sources that have lyrics for a song, in the listener's `order` (switched-off ones
 /// left out), then local-file and saved Musixmatch lyrics.
 pub fn available(order: &[(Provider, bool)], set: &LyricsSet) -> Vec<Provider> {
+    let synced = order
+        .iter()
+        .filter(|(p, on)| *on && p.sync() != SyncKind::Unsynced && set.get(*p).is_some_and(usable))
+        .map(|(p, _)| *p);
+    let ai = std::iter::once(Provider::AiWhisper).filter(|p| set.get(*p).is_some_and(usable));
+    let plain = order
+        .iter()
+        .filter(|(p, on)| *on && p.sync() == SyncKind::Unsynced && set.get(*p).is_some_and(usable))
+        .map(|(p, _)| *p);
     let extra = [Provider::LocalSynced, Provider::LocalPlain, Provider::MusixmatchSaved]
         .into_iter()
         .filter(|p| set.get(*p).is_some_and(usable));
-    order.iter().filter(|(p, on)| *on && set.get(*p).is_some_and(usable)).map(|(p, _)| *p).chain(extra).collect()
+    synced.chain(ai).chain(plain).chain(extra).collect()
 }
 
 /// The source a song's lyrics come from: its pick when that has lyrics, else the first

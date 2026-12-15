@@ -196,8 +196,10 @@ pub enum Req {
     YtCaptions { video_id: String },
     YtCaptionCues { video_id: String, vss_id: String, base_url: String, tlang: Option<String> },
     YtGenerateAiCaptions { video_id: String, start_secs: u32 },
+    MusicAiLyrics { track: Track, generation: u64 },
     YtWatchLaterAdd { video_id: String },
     YtDownloadVideo { track: Track, max_height: u32 },
+    YtMyChannel,
 }
 
 impl Req {
@@ -261,22 +263,24 @@ impl Req {
             Req::SetCookie(_) => crate::tr!("nav-sign-in"),
             Req::Logout => crate::tr!("settings-sign-out"),
             Req::Reachable => crate::tr!("settings-network"),
-            Req::YtHome { .. } => "YouTube Ana Sayfa",
-            Req::YtSubscriptions { .. } => "Abonelikler",
-            Req::YtLibrary { .. } => "YouTube Kitaplığı",
-            Req::YtSearch { .. } => "YouTube Arama",
-            Req::YtChannel { .. } => "YouTube Kanalı",
-            Req::YtWatch { .. } => "YouTube İzle",
+            Req::YtHome { .. } => crate::tr!("yt-req-home"),
+            Req::YtSubscriptions { .. } => crate::tr!("yt-nav-subscriptions"),
+            Req::YtLibrary { .. } => crate::tr!("yt-req-library"),
+            Req::YtSearch { .. } => crate::tr!("yt-req-search"),
+            Req::YtChannel { .. } => crate::tr!("yt-req-channel"),
+            Req::YtWatch { .. } => crate::tr!("yt-req-watch"),
             Req::YtShortsMore { .. } => "YouTube Shorts",
-            Req::YtCaptions { .. } | Req::YtCaptionCues { .. } | Req::YtGenerateAiCaptions { .. } => "YouTube Altyazılar",
-            Req::YtWatchLaterAdd { .. } => "Daha Sonra İzle",
-            Req::YtDownloadVideo { .. } => "Video İndirme (MP4)",
+            Req::YtCaptions { .. } | Req::YtCaptionCues { .. } | Req::YtGenerateAiCaptions { .. } => crate::tr!("yt-req-captions"),
+            Req::MusicAiLyrics { .. } => crate::tr!("yt-req-ai-lyrics"),
+            Req::YtWatchLaterAdd { .. } => crate::tr!("yt-nav-watch-later"),
+            Req::YtDownloadVideo { .. } => crate::tr!("yt-req-download-video"),
+            Req::YtMyChannel => crate::tr!("yt-nav-your-channel"),
         }
     }
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::Lyrics { .. } | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::KeptListed { .. } | Req::SongAlbum(_) | Req::YtWatch { .. } | Req::YtShortsMore { .. } | Req::YtCaptions { .. } | Req::YtCaptionCues { .. } | Req::YtGenerateAiCaptions { .. })
+        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::Lyrics { .. } | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::KeptListed { .. } | Req::SongAlbum(_) | Req::YtWatch { .. } | Req::YtShortsMore { .. } | Req::YtCaptions { .. } | Req::YtCaptionCues { .. } | Req::YtGenerateAiCaptions { .. } | Req::MusicAiLyrics { .. } | Req::YtMyChannel)
     }
 }
 
@@ -757,8 +761,10 @@ pub enum Resp {
     YtCaptions { video_id: String, res: Result<crate::ytweb::YtCaptionsInfo, String> },
     YtCaptionCues { video_id: String, vss_id: String, tlang: Option<String>, res: Result<Vec<crate::ytweb::YtCaptionCue>, String> },
     YtAiCaptionsStatus { video_id: String, status: Option<String>, cues: Option<Vec<crate::ytweb::YtCaptionCue>>, done: bool },
+    MusicAiLyricsStatus { video_id: String, status: Option<String>, lyrics: Option<lyrics::Lyrics>, done: bool },
     YtWatchLaterAdded { res: Result<(), String> },
     YtVideoDownloaded { title: String, path: PathBuf },
+    YtMyChannel(Option<String>),
 }
 
 impl Resp {
@@ -802,6 +808,7 @@ impl Resp {
                 | Resp::YtWatch { .. }
                 | Resp::YtShortsMore { .. }
                 | Resp::YtWatchLaterAdded { .. }
+                | Resp::YtMyChannel(_)
         )
     }
 
@@ -1384,6 +1391,8 @@ pub struct Backend {
     batch: Arc<std::sync::Mutex<DownloadQueue>>,
     new_playlists: Arc<NewPlaylists>,
     stt_cancel: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
+    music_stt_cancel: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
+    erlik_lyrics_alive: Arc<AtomicBool>,
     last_play_youtube: Arc<AtomicBool>,
 }
 
@@ -1412,9 +1421,47 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), refusals: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), stt_cancel: Default::default(), last_play_youtube: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), refusals: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), stt_cancel: Default::default(), music_stt_cancel: Default::default(), erlik_lyrics_alive: Default::default(), last_play_youtube: Default::default() };
         backend.keep_signed_in();
+        backend.start_bridge_probe();
         Ok(backend)
+    }
+
+    /// True if ErlikLyrics mod responded recently on `127.0.0.1:8974/status`.
+    pub fn erlik_lyrics_alive(&self) -> bool {
+        self.erlik_lyrics_alive.load(Ordering::Relaxed)
+    }
+
+    /// Cancel any active Music Whisper AI transcription & its playback gate watchdog.
+    pub fn cancel_music_ai_lyrics(&self) {
+        if let Ok(mut guard) = self.music_stt_cancel.lock()
+            && let Some(prev) = guard.take()
+        {
+            prev.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn bridge_http() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_millis(900))
+            .build()
+            .unwrap_or_else(|_| crate::proxy::http())
+    }
+
+    fn start_bridge_probe(&self) {
+        let alive = self.erlik_lyrics_alive.clone();
+        self.rt.spawn(async move {
+            let client = Self::bridge_http();
+            loop {
+                let ok = match client.get("http://127.0.0.1:8974/status").send().await {
+                    Ok(r) => r.status().is_success(),
+                    Err(_) => false,
+                };
+                alive.store(ok, Ordering::Relaxed);
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            }
+        });
     }
 
     /// Refresh the session's cookies every few minutes, as an open YouTube tab does:
@@ -2084,12 +2131,15 @@ impl Backend {
                     let (title, path) = saved?;
                     Resp::PlaylistExported { title, path }
                 }
-                Req::Play { video_id, generation, at, report, youtube, song_of, song } => match self.start_playback(&video_id, song_of.as_ref(), song.map(|t| *t), generation, at, report, youtube).await {
-                    Ok(()) => return Ok(None),
-                    Err(e) => {
-                        log::warn!("play {video_id}: {e:#}");
-                        let msg = if unreachable(&e) { crate::tr!("backend-unreachable").to_owned() } else { format!("{e:#}") };
-                        Resp::PlayError { generation, msg, offer_backup_at: None }
+                Req::Play { video_id, generation, at, report, youtube, song_of, song } => {
+                    self.cancel_music_ai_lyrics();
+                    match self.start_playback(&video_id, song_of.as_ref(), song.map(|t| *t), generation, at, report, youtube).await {
+                        Ok(()) => return Ok(None),
+                        Err(e) => {
+                            log::warn!("play {video_id}: {e:#}");
+                            let msg = if unreachable(&e) { crate::tr!("backend-unreachable").to_owned() } else { format!("{e:#}") };
+                            Resp::PlayError { generation, msg, offer_backup_at: None }
+                        }
                     }
                 },
                 Req::VideoStream { video_id, max_height } => {
@@ -2440,16 +2490,19 @@ impl Backend {
                     match outcome {
                         Ok(cues) => Resp::YtAiCaptionsStatus {
                             video_id,
-                            status: Some("AI Türkçe altyazı hazır".to_owned()),
+                            status: Some(crate::tr!("yt-ai-captions-ready").to_owned()),
                             cues: Some(cues),
                             done: true,
                         },
                         Err(e) => {
                             let msg = format!("{e:#}");
-                            let status = (!msg.contains("cancelled")).then(|| format!("AI altyazı hatası: {msg}"));
+                            let status = (!msg.contains("cancelled")).then(|| crate::tr!("yt-ai-captions-error", error = msg.as_str()));
                             Resp::YtAiCaptionsStatus { video_id, status, cues: None, done: true }
                         }
                     }
+                }
+                Req::MusicAiLyrics { track, generation } => {
+                    self.run_music_ai_lyrics(track, generation).await
                 }
                 Req::YtWatchLaterAdd { video_id } => {
                     let res = crate::ytweb::add_to_watch_later(api, &video_id).await.map_err(|e| format!("{e:#}"));
@@ -2458,6 +2511,10 @@ impl Backend {
                 Req::YtDownloadVideo { track, max_height } => {
                     let path = self.download_yt_video_mp4(&track, max_height).await?;
                     Resp::YtVideoDownloaded { title: track.title, path }
+                }
+                Req::YtMyChannel => {
+                    let id = crate::ytweb::my_channel_id(api).await.unwrap_or(None);
+                    Resp::YtMyChannel(id)
                 }
             }))
         }
@@ -2806,10 +2863,293 @@ impl Backend {
             if let Some(ms) = ms.filter(|ms| *ms > 0) {
                 return Some((ms / 1000) as u32);
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         log::info!("lyrics: no duration for {video_id}");
         None
+    }
+
+    async fn post_bridge_captions(client: &reqwest::Client, title: &str, artist: &str, lrc: &str, kind: &str, lang: &str) {
+        let body = serde_json::json!({
+            "title": title,
+            "artist": artist,
+            "lrc": lrc,
+            "kind": kind,
+            "lang": lang,
+        });
+        let _ = client.post("http://127.0.0.1:8974/captions").json(&body).send().await;
+    }
+
+    async fn run_music_ai_lyrics(&self, track: Track, generation: u64) -> Resp {
+        let video_id = track.id.clone();
+        let artist = track.artist_line();
+        let bridge = Self::bridge_http();
+
+        // Confirm ErlikLyrics is currently reachable right before engaging playback gating.
+        let alive = match bridge.get("http://127.0.0.1:8974/status").send().await {
+            Ok(r) => r.status().is_success(),
+            Err(_) => false,
+        };
+        self.erlik_lyrics_alive.store(alive, Ordering::Relaxed);
+        if !alive {
+            return Resp::MusicAiLyricsStatus { video_id, status: None, lyrics: None, done: true };
+        }
+
+        // Fast path: disk-cached Whisper AI music lyrics need no pause or waiting.
+        if let Some((lang, cached)) = crate::stt::load_music_cached(&self.data_dir, &video_id)
+            && !cached.is_empty()
+        {
+            let lrc = crate::stt::cues_to_lrc(&cached);
+            let lyr = crate::stt::cues_to_lyrics(&cached, lang.clone());
+            Self::post_bridge_captions(&bridge, &track.title, &artist, &lrc, "ai-whisper", lang.as_deref().unwrap_or("")).await;
+            return Resp::MusicAiLyricsStatus {
+                video_id,
+                status: Some(crate::tr!("yt-ai-lyrics-cached").to_owned()),
+                lyrics: Some(lyr),
+                done: true,
+            };
+        }
+
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Ok(mut guard) = self.music_stt_cancel.lock() {
+            if let Some(prev) = guard.replace(cancel.clone()) {
+                prev.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let ready_until_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let chunk1_done = Arc::new(AtomicBool::new(false));
+        let all_done = Arc::new(AtomicBool::new(false));
+        let gate_failed = Arc::new(AtomicBool::new(false));
+
+        // Immediately pause playback until chunk 1 (0..30s) + 5s advance buffer is ready.
+        self.audio.send(AudioCmd::Pause);
+        let bridge_status = format!("[00:00.00] {}", crate::tr!("yt-ai-lyrics-bridge-preparing"));
+        Self::post_bridge_captions(&bridge, &track.title, &artist, &bridge_status, "ai-status", "").await;
+        let _ = self.tx.send(Resp::MusicAiLyricsStatus {
+            video_id: video_id.clone(),
+            status: Some(crate::tr!("yt-ai-lyrics-preparing-first").to_owned()),
+            lyrics: None,
+            done: false,
+        });
+        (self.wake)();
+
+        // 100ms Playback Gate Watchdog: holds before chunk 1 + 5s, and pauses again if playback catches up.
+        {
+            let audio = self.audio.clone();
+            let tx = self.tx.clone();
+            let wake = self.wake.clone();
+            let cancel_w = cancel.clone();
+            let ready_w = ready_until_ms.clone();
+            let c1_w = chunk1_done.clone();
+            let all_w = all_done.clone();
+            let fail_w = gate_failed.clone();
+            let vid_w = video_id.clone();
+
+            self.rt.spawn(async move {
+                enum Phase {
+                    WaitingChunk1 { rewound: bool },
+                    Countdown { deadline: std::time::Instant, last_rem: u64 },
+                    Active,
+                    CatchUpPaused,
+                }
+                let mut phase = Phase::WaitingChunk1 { rewound: false };
+                let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+                loop {
+                    tick.tick().await;
+                    if cancel_w.load(Ordering::Relaxed) || audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
+                        break;
+                    }
+                    if fail_w.load(Ordering::Acquire) {
+                        if !matches!(phase, Phase::Active) {
+                            audio.send(AudioCmd::Resume);
+                        }
+                        break;
+                    }
+
+                    let playing = audio.status.playing.load(Ordering::Relaxed);
+                    let pos_ms = audio.status.position().as_millis() as u64;
+                    let frontier = ready_w.load(Ordering::Acquire);
+                    let done = all_w.load(Ordering::Acquire);
+
+                    match &mut phase {
+                        Phase::WaitingChunk1 { rewound } => {
+                            if playing {
+                                audio.send(AudioCmd::Pause);
+                                if !*rewound && pos_ms > 450 {
+                                    *rewound = true;
+                                    audio.send(AudioCmd::Seek(std::time::Duration::ZERO));
+                                }
+                            }
+                            if c1_w.load(Ordering::Acquire) {
+                                if done {
+                                    audio.send(AudioCmd::Resume);
+                                    break;
+                                }
+                                phase = Phase::Countdown {
+                                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+                                    last_rem: 6,
+                                };
+                            }
+                        }
+                        Phase::Countdown { deadline, last_rem } => {
+                            if playing {
+                                audio.send(AudioCmd::Pause);
+                            }
+                            if done {
+                                audio.send(AudioCmd::Resume);
+                                break;
+                            }
+                            let now = std::time::Instant::now();
+                            if now >= *deadline {
+                                if pos_ms.saturating_add(1200) >= frontier {
+                                    phase = Phase::CatchUpPaused;
+                                    let _ = tx.send(Resp::MusicAiLyricsStatus {
+                                        video_id: vid_w.clone(),
+                                        status: Some(crate::tr!("yt-ai-lyrics-waiting").to_owned()),
+                                        lyrics: None,
+                                        done: false,
+                                    });
+                                    (wake)();
+                                } else {
+                                    audio.send(AudioCmd::Resume);
+                                    phase = Phase::Active;
+                                    let _ = tx.send(Resp::MusicAiLyricsStatus {
+                                        video_id: vid_w.clone(),
+                                        status: Some(crate::tr!("yt-ai-lyrics-first-ready-playing").to_owned()),
+                                        lyrics: None,
+                                        done: false,
+                                    });
+                                    (wake)();
+                                }
+                            } else {
+                                let rem = deadline.saturating_duration_since(now).as_secs_f64().ceil() as u64;
+                                if rem > 0 && rem != *last_rem {
+                                    *last_rem = rem;
+                                    let _ = tx.send(Resp::MusicAiLyricsStatus {
+                                        video_id: vid_w.clone(),
+                                        status: Some(crate::tr!("yt-ai-lyrics-countdown", secs = rem)),
+                                        lyrics: None,
+                                        done: false,
+                                    });
+                                    (wake)();
+                                }
+                            }
+                        }
+                        Phase::Active => {
+                            if done {
+                                break;
+                            }
+                            if playing && pos_ms.saturating_add(1200) >= frontier {
+                                audio.send(AudioCmd::Pause);
+                                phase = Phase::CatchUpPaused;
+                                let _ = tx.send(Resp::MusicAiLyricsStatus {
+                                    video_id: vid_w.clone(),
+                                    status: Some(crate::tr!("yt-ai-lyrics-waiting").to_owned()),
+                                    lyrics: None,
+                                    done: false,
+                                });
+                                (wake)();
+                            }
+                        }
+                        Phase::CatchUpPaused => {
+                            if done || pos_ms.saturating_add(2500) < frontier {
+                                audio.send(AudioCmd::Resume);
+                                if done {
+                                    break;
+                                }
+                                phase = Phase::Active;
+                                let _ = tx.send(Resp::MusicAiLyricsStatus {
+                                    video_id: vid_w.clone(),
+                                    status: Some(crate::tr!("yt-ai-lyrics-resuming").to_owned()),
+                                    lyrics: None,
+                                    done: false,
+                                });
+                                (wake)();
+                            } else if playing {
+                                audio.send(AudioCmd::Pause);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        let vd = self.api.visitor_data(false).await.unwrap_or_default();
+        let http = self.http();
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        let rt_handle = self.rt.clone();
+        let vid_cb = video_id.clone();
+        let title_cb = track.title.clone();
+        let artist_cb = artist.clone();
+        let ready_cb = ready_until_ms.clone();
+        let c1_cb = chunk1_done.clone();
+
+        let outcome = crate::stt::generate_music_ai_lyrics(&http, &self.data_dir, &video_id, &vd, cancel.clone(), move |prog| {
+            ready_cb.store(prog.ready_until_ms, Ordering::Release);
+            if prog.chunk_idx == 0 {
+                c1_cb.store(true, Ordering::Release);
+            }
+            if !prog.cues.is_empty() {
+                let lrc = crate::stt::cues_to_lrc(&prog.cues);
+                let lang_str = prog.lang.as_deref().unwrap_or("").to_owned();
+                let bridge_c = Self::bridge_http();
+                let t_c = title_cb.clone();
+                let a_c = artist_cb.clone();
+                rt_handle.spawn(async move {
+                    Self::post_bridge_captions(&bridge_c, &t_c, &a_c, &lrc, "ai-whisper", &lang_str).await;
+                });
+                let lyr = crate::stt::cues_to_lyrics(&prog.cues, prog.lang);
+                let _ = tx.send(Resp::MusicAiLyricsStatus {
+                    video_id: vid_cb.clone(),
+                    status: Some(prog.status),
+                    lyrics: Some(lyr),
+                    done: false,
+                });
+                (wake)();
+            } else if prog.chunk_idx == 0 {
+                let bridge_c = Self::bridge_http();
+                let t_c = title_cb.clone();
+                let a_c = artist_cb.clone();
+                rt_handle.spawn(async move {
+                    Self::post_bridge_captions(&bridge_c, &t_c, &a_c, "[00:00.00] ♪", "ai-whisper", "").await;
+                });
+            }
+        })
+        .await;
+
+        match outcome {
+            Ok((lang, cues)) => {
+                ready_until_ms.store(u64::MAX, Ordering::Release);
+                chunk1_done.store(true, Ordering::Release);
+                all_done.store(true, Ordering::Release);
+                if cues.is_empty() {
+                    Resp::MusicAiLyricsStatus {
+                        video_id,
+                        status: Some(crate::tr!("yt-ai-lyrics-no-speech").to_owned()),
+                        lyrics: None,
+                        done: true,
+                    }
+                } else {
+                    let lrc = crate::stt::cues_to_lrc(&cues);
+                    let lyr = crate::stt::cues_to_lyrics(&cues, lang.clone());
+                    Self::post_bridge_captions(&bridge, &track.title, &artist, &lrc, "ai-whisper", lang.as_deref().unwrap_or("")).await;
+                    Resp::MusicAiLyricsStatus {
+                        video_id,
+                        status: Some(crate::tr!("yt-ai-lyrics-ready").to_owned()),
+                        lyrics: Some(lyr),
+                        done: true,
+                    }
+                }
+            }
+            Err(e) => {
+                gate_failed.store(true, Ordering::Release);
+                let msg = format!("{e:#}");
+                let status = (!msg.contains("cancelled")).then(|| crate::tr!("yt-ai-lyrics-error", error = msg.as_str()));
+                Resp::MusicAiLyricsStatus { video_id, status, lyrics: None, done: true }
+            }
+        }
     }
 
     /// Sign in with the youtube.com cookies the Google sign-in window hands over.

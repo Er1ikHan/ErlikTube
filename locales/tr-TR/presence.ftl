@@ -42,3 +42,6 @@ discord-preview-paused = Kart duraklatıldığında gizlenir. Görünür kalmas�
 discord-preview-buttons = Düğmeleri yalnızca diğerleri görebilir.
 discord-listening-to = { $name } dinliyorum
 discord-listen-on-youtube = YouTube Music'de dinle
+
+## Tamamlanan Türkçe Çeviriler
+discord-status-both-desc = Adınızın altında her iki satırı “Satır 1 - Satır 2” olarak gösterir. Profil kartının ilk satırı da ikisini birden gösterir.

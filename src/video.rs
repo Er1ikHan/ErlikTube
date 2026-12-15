@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use openh264::OpenH264API;
@@ -54,9 +54,17 @@ pub(crate) fn find<'a>(b: &'a [u8], path: &[&str]) -> Option<&'a [u8]> {
     if rest.is_empty() { Some(body) } else { find(body, rest) }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoCodec {
+    H264,
+    Av1,
+    Vp9,
+}
+
 /// What the start of the file says about all of it.
 #[derive(Debug, PartialEq)]
 pub struct Track {
+    codec: VideoCodec,
     /// The decoder's setup, as length-prefixed-free NAL units with start codes.
     params: Vec<u8>,
     /// Bytes in each NAL unit's length prefix.
@@ -246,35 +254,54 @@ impl Bits<'_> {
     }
 }
 
+fn parse_colr_box(stsd: &[u8]) -> Option<Colors> {
+    let pos = stsd.windows(4).position(|w| w == b"colr")?;
+    let payload = stsd.get(pos + 4..)?;
+    if payload.get(..4) != Some(b"nclx") || payload.len() < 11 {
+        return None;
+    }
+    let matrix = u16::from_be_bytes([payload[8], payload[9]]);
+    let full_range = (payload[10] & 0x80) != 0;
+    Some(Colors { full_range, bt601: matches!(matrix, 5 | 6) })
+}
+
 fn parse_track(moov: &[u8]) -> Option<Track> {
     let mdia = ["trak", "mdia"];
     let mdhd = find(moov, &[mdia[0], mdia[1], "mdhd"])?;
     let timescale = if mdhd[0] == 1 { be32(mdhd, 20)? } else { be32(mdhd, 12)? };
     let stsd = find(moov, &["trak", "mdia", "minf", "stbl", "stsd"])?;
-    let at = stsd.windows(4).position(|w| w == b"avcC")? + 4;
-    let c = stsd.get(at..)?;
-    let nal_len = (*c.get(4)? & 3) as usize + 1;
-    // The first SPS's: the one a stream starts with.
-    let colors = c.get(6..8).and_then(|n| c.get(8..8 + u16::from_be_bytes([n[0], n[1]]) as usize)).and_then(sps_colors).unwrap_or_default();
-    let mut params = Vec::new();
-    let mut o = 6;
-    let mut copy = |count: usize, o: &mut usize| -> Option<()> {
-        for _ in 0..count {
-            let n = u16::from_be_bytes([*c.get(*o)?, *c.get(*o + 1)?]) as usize;
-            params.extend_from_slice(&[0, 0, 0, 1]);
-            params.extend_from_slice(c.get(*o + 2..*o + 2 + n)?);
-            *o += 2 + n;
-        }
-        Some(())
+    let (codec, params, nal_len, colors) = if let Some(avcc_pos) = stsd.windows(4).position(|w| w == b"avcC") {
+        let c = stsd.get(avcc_pos + 4..)?;
+        let nal_len = (*c.get(4)? & 3) as usize + 1;
+        // The first SPS's: the one a stream starts with.
+        let colors = c.get(6..8).and_then(|n| c.get(8..8 + u16::from_be_bytes([n[0], n[1]]) as usize)).and_then(sps_colors).unwrap_or_default();
+        let mut params = Vec::new();
+        let mut o = 6;
+        let mut copy = |count: usize, o: &mut usize| -> Option<()> {
+            for _ in 0..count {
+                let n = u16::from_be_bytes([*c.get(*o)?, *c.get(*o + 1)?]) as usize;
+                params.extend_from_slice(&[0, 0, 0, 1]);
+                params.extend_from_slice(c.get(*o + 2..*o + 2 + n)?);
+                *o += 2 + n;
+            }
+            Some(())
+        };
+        copy((*c.get(5)? & 31) as usize, &mut o)?;
+        let pps = *c.get(o)? as usize;
+        o += 1;
+        copy(pps, &mut o)?;
+        (VideoCodec::H264, params, nal_len, colors)
+    } else if stsd.windows(4).any(|w| w == b"av1C") {
+        (VideoCodec::Av1, Vec::new(), 0, parse_colr_box(stsd).unwrap_or_default())
+    } else if stsd.windows(4).any(|w| w == b"vpcC") {
+        (VideoCodec::Vp9, Vec::new(), 0, parse_colr_box(stsd).unwrap_or_default())
+    } else {
+        return None;
     };
-    copy((*c.get(5)? & 31) as usize, &mut o)?;
-    let pps = *c.get(o)? as usize;
-    o += 1;
-    copy(pps, &mut o)?;
     let default_duration = find(moov, &["mvex", "trex"]).and_then(|t| be32(t, 12)).unwrap_or(0);
     // With B-frames the first frame shows late; the edit list takes that back out.
     let start = find(moov, &["trak", "edts", "elst"]).and_then(|e| if e[0] == 1 { be64(e, 16).map(|v| v as i64) } else { be32(e, 12).map(|v| v as i32 as i64) }).filter(|v| *v > 0).unwrap_or(0);
-    Some(Track { params, nal_len, timescale, default_duration, start, colors })
+    Some(Track { codec, params, nal_len, timescale, default_duration, start, colors })
 }
 
 /// One piece of the file, from its index.
@@ -680,19 +707,80 @@ mod mf {
     use std::ptr::read_unaligned;
 
     use windows::Win32::Media::MediaFoundation::{
-        IMFMediaType, IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
-        MFShutdown, MFStartup, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-        MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoArea,
+        IMFActivate, IMFMediaType, IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
+        MFShutdown, MFStartup, MFTEnumEx, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFVideoArea,
         MFVideoFormat_H264, MFVideoFormat_NV12, MFSTARTUP_LITE, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
         MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE,
         MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_VERSION,
     };
-    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
     use windows::core::GUID;
 
-    use super::{Colors, nv12_to_image};
+    use super::{Colors, VideoCodec, nv12_to_image};
 
     const CLSID_CMS_H264_DECODER_MFT: GUID = GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
+    const MFVIDEOFORMAT_AV1: GUID = GUID::from_u128(0x31305641_0000_0010_8000_00aa00389b71);
+    const MFVIDEOFORMAT_VP90: GUID = GUID::from_u128(0x30395056_0000_0010_8000_00aa00389b71);
+
+    fn subtype_for(codec: VideoCodec) -> GUID {
+        match codec {
+            VideoCodec::H264 => MFVideoFormat_H264,
+            VideoCodec::Av1 => MFVIDEOFORMAT_AV1,
+            VideoCodec::Vp9 => MFVIDEOFORMAT_VP90,
+        }
+    }
+
+    fn create_mft(codec: VideoCodec) -> anyhow::Result<IMFTransform> {
+        if codec == VideoCodec::H264 {
+            return Ok(unsafe { CoCreateInstance(&CLSID_CMS_H264_DECODER_MFT, None, CLSCTX_INPROC_SERVER)? });
+        }
+        let info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype_for(codec) };
+        let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        unsafe {
+            MFTEnumEx(
+                MFT_CATEGORY_VIDEO_DECODER,
+                MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                Some(&info),
+                None,
+                &mut activates,
+                &mut count,
+            )?;
+        }
+        if activates.is_null() || count == 0 {
+            anyhow::bail!("no MFT decoder found for {codec:?}");
+        }
+        let slice = unsafe { std::slice::from_raw_parts_mut(activates, count as usize) };
+        let mut picked: Option<IMFTransform> = None;
+        for act in slice.iter().flatten() {
+            if picked.is_none()
+                && let Ok(mft) = unsafe { act.ActivateObject::<IMFTransform>() }
+            {
+                picked = Some(mft);
+            }
+        }
+        for slot in slice.iter_mut() {
+            drop(slot.take());
+        }
+        unsafe { CoTaskMemFree(Some(activates as *const _)) };
+        picked.ok_or_else(|| anyhow::anyhow!("failed to activate {codec:?} MFT decoder"))
+    }
+
+    pub fn probe_codec(codec: VideoCodec) -> bool {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            if MFStartup(MF_VERSION, MFSTARTUP_LITE).is_err() {
+                return false;
+            }
+        }
+        let ok = create_mft(codec).is_ok();
+        unsafe {
+            let _ = MFShutdown();
+        }
+        ok
+    }
 
     pub struct MfDecoder {
         mft: IMFTransform,
@@ -710,27 +798,32 @@ mod mf {
     }
 
     impl MfDecoder {
+        #[allow(dead_code)]
         pub fn new(params: &[u8], width: u32, height: u32) -> anyhow::Result<Self> {
+            Self::new_for_codec(VideoCodec::H264, params, width, height)
+        }
+
+        pub fn new_for_codec(codec: VideoCodec, params: &[u8], width: u32, height: u32) -> anyhow::Result<Self> {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
             }
             let init = (|| -> anyhow::Result<Self> {
-                let mft: IMFTransform = unsafe { CoCreateInstance(&CLSID_CMS_H264_DECODER_MFT, None, CLSCTX_INPROC_SERVER)? };
+                let mft = create_mft(codec)?;
                 unsafe {
                     if let Ok(attrs) = mft.GetAttributes() {
                         let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
                     }
                     let in_mt: IMFMediaType = MFCreateMediaType()?;
                     in_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-                    in_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+                    in_mt.SetGUID(&MF_MT_SUBTYPE, &subtype_for(codec))?;
                     in_mt.SetUINT64(&MF_MT_FRAME_SIZE, (u64::from(width.max(16)) << 32) | u64::from(height.max(16)))?;
                     mft.SetInputType(0, &in_mt, 0)?;
                 }
                 let mut dec = Self {
                     mft,
-                    params: params.to_vec(),
-                    need_params: true,
+                    params: if codec == VideoCodec::H264 { params.to_vec() } else { Vec::new() },
+                    need_params: codec == VideoCodec::H264,
                     stream_w: width.max(16),
                     stream_h: height.max(16),
                     coded_w: width.max(16),
@@ -905,6 +998,34 @@ mod mf {
     }
 }
 
+pub fn supports_av1() -> bool {
+    static AV1_OK: OnceLock<bool> = OnceLock::new();
+    *AV1_OK.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            mf::probe_codec(VideoCodec::Av1)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
+pub fn supports_vp9() -> bool {
+    static VP9_OK: OnceLock<bool> = OnceLock::new();
+    *VP9_OK.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            mf::probe_codec(VideoCodec::Vp9)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
 enum VideoDecoder {
     #[cfg(windows)]
     Mf(mf::MfDecoder),
@@ -918,16 +1039,22 @@ impl VideoDecoder {
     fn open(track: &Track, width: u32, height: u32) -> anyhow::Result<Self> {
         #[cfg(windows)]
         {
-            match mf::MfDecoder::new(&track.params, width, height) {
+            match mf::MfDecoder::new_for_codec(track.codec, &track.params, width, height) {
                 Ok(d) => {
-                    log::info!("video: Windows Media Foundation H.264 decoder active ({width}x{height})");
+                    log::info!("video: Windows Media Foundation {:?} decoder active ({width}x{height})", track.codec);
                     return Ok(Self::Mf(d));
                 }
-                Err(e) => log::warn!("video: MF decoder init failed ({e:#}); falling back to OpenH264"),
+                Err(e) => {
+                    if track.codec != VideoCodec::H264 {
+                        anyhow::bail!("MF {:?} decoder init failed ({e:#})", track.codec);
+                    }
+                    log::warn!("video: MF decoder init failed ({e:#}); falling back to OpenH264");
+                }
             }
         }
         #[cfg(not(windows))]
         let _ = (width, height);
+        anyhow::ensure!(track.codec == VideoCodec::H264, "{:?} decoding requires Windows Media Foundation", track.codec);
         Ok(Self::OpenH264 { dec: new_decoder(track)?, pending: BinaryHeap::new() })
     }
 
@@ -1056,6 +1183,7 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
     let _dl_guard = StopGuard(dl_stop.clone());
     let rx = spawn_fragment_prefetcher(fragments.clone(), url.into_inner(), http.clone(), dl_stop, seek_req.clone());
 
+    let ready_cap = if stream.height >= 2160 { 6 } else if stream.height >= 1440 { 12 } else { READY };
     let mut next = start_frag;
     let mut last_out = fragments[next].start;
     let mut restart = None;
@@ -1076,7 +1204,7 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
             *seek_req.lock().unwrap() = (dl_gen, at);
             while rx.try_recv().is_ok() {}
         }
-        if shared.frames.lock().unwrap().len() >= READY || next >= fragments.len() {
+        if shared.frames.lock().unwrap().len() >= ready_cap || next >= fragments.len() {
             std::thread::sleep(Duration::from_millis(8));
             continue;
         }
@@ -1108,14 +1236,20 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
                 restart = Some(at);
                 continue 'play;
             }
-            if sample.pts < clock - LATE && disposable(data, track.nal_len) {
+            if waiting_since.is_none() && track.codec == VideoCodec::H264 && sample.pts < clock - LATE && disposable(data, track.nal_len) {
                 continue;
             }
-            decoder.decode(&annex_b(data, track.nal_len), sample.pts, track.colors, &mut decoded_batch);
+            let raw_input: std::borrow::Cow<'_, [u8]> = if track.codec == VideoCodec::H264 {
+                std::borrow::Cow::Owned(annex_b(data, track.nal_len))
+            } else {
+                std::borrow::Cow::Borrowed(data)
+            };
+            decoder.decode(&raw_input, sample.pts, track.colors, &mut decoded_batch);
             for (pts, image) in decoded_batch.drain(..) {
                 last_out = pts;
                 let clock = video_clock(status);
-                if pts < clock - LATE {
+                let first_frame = waiting_since.is_some();
+                if !first_frame && pts < clock - LATE {
                     if pts < clock - 0.6 {
                         consecutive_late += 1;
                         if consecutive_late >= 15 {
@@ -1139,7 +1273,7 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
                         restart = Some(at);
                         continue 'play;
                     }
-                    if shared.frames.lock().unwrap().len() < READY {
+                    if shared.frames.lock().unwrap().len() < ready_cap {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(6));
@@ -1464,7 +1598,7 @@ mod tests {
     }
 
     fn track() -> Track {
-        Track { params: vec![], nal_len: 4, timescale: 1000, default_duration: 40, start: 80, colors: Colors::default() }
+        Track { codec: VideoCodec::H264, params: vec![], nal_len: 4, timescale: 1000, default_duration: 40, start: 80, colors: Colors::default() }
     }
 
     #[test]
@@ -1598,7 +1732,7 @@ mod tests {
         let second = boxed(b"trun", &u32s(&[0, 3]));
         let traf = boxed(b"traf", &[tfhd, tfdt, first, second].concat());
         let moof = boxed(b"moof", &traf);
-        let track = Track { params: vec![], nal_len: 4, timescale: 30, default_duration: 0, start: 0, colors: Colors::default() };
+        let track = Track { codec: VideoCodec::H264, params: vec![], nal_len: 4, timescale: 30, default_duration: 0, start: 0, colors: Colors::default() };
         let samples = parse_fragment(&moof, &track);
         assert_eq!(samples.len(), 5);
         assert_eq!(samples.iter().map(|s| s.at).collect::<Vec<_>>(), [200, 210, 220, 230, 240]);
@@ -1800,5 +1934,21 @@ mod tests {
         assert_eq!(img.size, [w, h]);
         assert!(img.pixels[4 * w + 4].r() > 170, "left pixel={:?}", img.pixels[4 * w + 4]);
         assert!(img.pixels[4 * w + w - 4].b() > 150, "right pixel={:?}", img.pixels[4 * w + w - 4]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_mf_probes_av1_and_vp9_decoders() {
+        // Must execute cleanly without panicking; if MS Store extensions are installed, verify activation.
+        let av1 = supports_av1();
+        let vp9 = supports_vp9();
+        if av1 {
+            let dec = super::mf::MfDecoder::new_for_codec(VideoCodec::Av1, &[], 1280, 720);
+            assert!(dec.is_ok(), "AV1 probe true but init failed: {:?}", dec.err());
+        }
+        if vp9 {
+            let dec = super::mf::MfDecoder::new_for_codec(VideoCodec::Vp9, &[], 1280, 720);
+            assert!(dec.is_ok(), "VP9 probe true but init failed: {:?}", dec.err());
+        }
     }
 }

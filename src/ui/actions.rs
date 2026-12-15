@@ -376,7 +376,7 @@ impl App {
                 self.backend.request(Req::Download { track, for_video });
             }
             Action::YtDownloadVideo(track) => {
-                self.toast(format!("MP4 indiriliyor: {}…", track.title));
+                self.toast(crate::tr!("yt-downloading-mp4", title = track.title.as_str()));
                 self.backend.request(Req::YtDownloadVideo {
                     track,
                     max_height: self.video_quality,
@@ -384,7 +384,7 @@ impl App {
             }
             Action::YtWatchLater(video_id) => {
                 if !self.logged_in {
-                    self.toast("Daha Sonra İzle için Google hesabınızla giriş yapın.");
+                    self.toast(crate::tr!("yt-watch-later-sign-in"));
                 } else {
                     self.backend.request(Req::YtWatchLaterAdd { video_id });
                 }

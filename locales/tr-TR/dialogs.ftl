@@ -55,3 +55,34 @@ dialog-add-duplicates-body =
     }
 dialog-add-anyway = Yine de ekle
 dialog-skip-duplicates = Yinelenenleri atla
+
+## Tamamlanan Türkçe Çeviriler
+dialog-lyrics-title = Şarkı sözü ara
+dialog-lyrics-field-title = Başlık
+dialog-lyrics-hint-title = Şarkı adı
+dialog-lyrics-field-artist = Sanatçı
+dialog-lyrics-hint-artist = Sanatçı adı
+dialog-lyrics-field-album = Albüm
+dialog-lyrics-hint-album = İsteğe bağlı
+dialog-lyrics-field-duration = Süre
+dialog-lyrics-hint-duration = örn. 3:45
+dialog-lyrics-search = Ara
+dialog-lyrics-import = Dosyadan içe aktar…
+dialog-lyrics-searching = Aranıyor…
+dialog-lyrics-no-results = Şarkı sözü bulunamadı. Başlığı veya sanatçıyı düzenlemeyi deneyin ya da dosya içe aktarın.
+dialog-lyrics-import-empty = Bu dosyada kullanılabilir şarkı sözü yok.
+dialog-lyrics-import-failed = Dosya okunamadı: { $error }
+dialog-lyrics-import-too-large = Bu dosya şarkı sözü için çok büyük ({ $limit } MB üzerinde).
+dialog-lyrics-import-not-utf8 = Bu dosya UTF-8 veya UTF-16 metin değil, bu nedenle şarkı sözü olarak okunamıyor.
+dialog-lyrics-search-failed = Şarkı sözü hizmetlerine ulaşılamadı. Bağlantınızı kontrol edip tekrar deneyin.
+dialog-lyrics-file-filter = Şarkı sözleri
+lyrics-source-local-file = Yerel dosya
+dialog-lyrics-lines =
+    { $count ->
+        [one] { $count } satır
+       *[other] { $count } satır
+    }
+dialog-export-playlist = Çalma listesini dışa aktar
+dialog-export-csv = CSV olarak kaydet…
+dialog-export-json = JSON olarak kaydet…
+dialog-export-extension = Bu biçim için .{ $extension } dosya uzantısını kullanın.

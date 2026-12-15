@@ -38,3 +38,6 @@ backend-channel-not-saved = Kanal seçimi kaydedilemedi
 status-another-channel = başka bir kanal
 audio-no-device = Ses çıkış aygıtı yok
 audio-seek-failed = Atlama başarısız: { $error }
+
+## Tamamlanan Türkçe Çeviriler
+backend-cookie-no-sapisid = bu çerezlerde SAPISID çerezi yok, yani oturum açılmış bir oturuma ait değiller; yeniden giriş yapın

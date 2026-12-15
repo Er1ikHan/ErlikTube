@@ -158,3 +158,84 @@ transfer-error-no-songs = Bu Spotify çalma listesinde şarkı yok
 transfer-error-library-sign-in = Spotify kitaplığınızı döndürmedi; Spotify’da tekrar oturum açın
 transfer-error-liked-sign-in = Spotify Beğenilen Şarkıları döndürmedi; Spotify’da tekrar oturum açın
 transfer-error-expired = Spotify oturumunuzun süresi doldu. Spotify’da tekrar oturum açın
+
+## Tamamlanan Türkçe Çeviriler
+transfer-start-batch = { $count } aktarımı başlat
+transfer-batch-destination = Her çalma listesi ayrı bir gizli çalma listesine aktarılır. Spotify Beğenilen Şarkılar, YouTube Music Beğenilen Müzikler'e gider.
+transfer-batch-sequence = Aktarımlar tek tek çalışır ve bir eşleşme inceleme gerektirdiğinde duraklar.
+transfer-batch-pending =
+    { $count ->
+        [one] 1 aktarım sırada
+       *[other] { $count } aktarım sırada
+        }
+transfer-sp-dc-desc = Tarayıcınızdan open.spotify.com sp_dc çerezini yapıştırın.
+transfer-paste-sp-dc = sp_dc çerezini yapıştır
+transfer-sp-dc-instructions = Tarayıcınızda open.spotify.com adresini açın ve geliştirici araçlarını açın (F12 veya Mac'te ⌥⌘I). Uygulama (Firefox'ta Depolama) › Çerezler altında sp_dc değerini kopyalayın.
+transfer-sp-dc-hint = sp_dc çerez değeri
+transfer-pick-song = Kullanmak için bir şarkıya tıklayın.
+transfer-open-playlist-part = { $part }. bölümü aç
+transfer-batch-complete = Toplu aktarım tamamlandı
+sync-title = Eşitlenen çalma listeleri
+sync-keep = Eşitli tut
+sync-keep-desc = Spotify'a sonradan eklenen şarkılar buraya da eklenir.
+sync-check-now = Şimdi kontrol et
+sync-open-playlist = Çalma listesini aç
+sync-stop = Eşitlemeyi durdur
+sync-review = İncele
+sync-use-sign-in = Bu oturumu kullan
+sync-other-sign-in = Başka bir YouTube Music hesabıyla oluşturuldu
+sync-checking = Spotify kontrol ediliyor…
+sync-up-to-date = Güncel
+sync-never-checked = henüz kontrol edilmedi
+sync-checked-now = az önce kontrol edildi
+sync-checked-minutes = { $count } dakika önce kontrol edildi
+sync-checked-hours =
+    { $count ->
+        [one] 1 saat önce kontrol edildi
+       *[other] { $count } saat önce kontrol edildi
+    }
+sync-checked-days =
+    { $count ->
+        [one] dün kontrol edildi
+       *[other] { $count } gün önce kontrol edildi
+    }
+sync-added =
+    { $count ->
+        [one] 1 şarkı eklendi
+       *[other] { $count } şarkı eklendi
+    }
+sync-to-review =
+    { $count ->
+        [one] 1 yeni şarkının incelenmesi gerekiyor
+       *[other] { $count } yeni şarkının incelenmesi gerekiyor
+    }
+sync-nothing-to-review = İncelenmeyi bekleyen şarkı yok
+sync-error-other-account = Bu çalma listesi başka bir YouTube Music oturumuyla eşitlenmişti
+sync-paused-sign-in = Duraklatıldı · yeniden Spotify'a giriş yapın
+sync-unreadable = Okunamıyor: Spotify çalma listesi silinmiş veya gizli yapılmış
+sync-playlist-gone = YouTube Music çalma listesi silinmiş
+sync-needs-you = İnceleme gerekli
+sync-notice =
+    { $count ->
+        [one] { $name } listesine 1 şarkı eklendi
+       *[other] { $name } listesine { $count } şarkı eklendi
+    }
+sync-auto = Eşitlenen listeleri kontrol et
+sync-auto-desc = Uygulama açıkken Spotify'daki yeni şarkıları arar.
+sync-auto-off = Kapalı
+sync-auto-start = Uygulama başlarken
+sync-auto-hours = Her 6 saatte bir
+sync-remove = Spotify'dan kaldırılan şarkıları çıkar
+sync-removed =
+    { $count ->
+        [one] 1 şarkı kaldırıldı
+       *[other] { $count } şarkı kaldırıldı
+    }
+sync-notice-removed =
+    { $count ->
+        [one] { $name } listesinden 1 şarkı kaldırıldı
+       *[other] { $name } listesinden { $count } şarkı kaldırıldı
+    }
+sync-error-empty = Spotify boş bir çalma listesi döndürdü, bu yüzden hiçbir şey kaldırılmadı
+sync-error-remove = Şarkılar YouTube Music çalma listesinden kaldırılamadı
+sync-tag = Spotify'dan eşitlendi

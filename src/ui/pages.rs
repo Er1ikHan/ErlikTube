@@ -2901,7 +2901,7 @@ fn settings_account(app: &mut App, ui: &mut Ui) {
     }
 }
 
-fn channel_picker(app: &mut App, ui: &mut Ui) {
+pub(super) fn channel_picker(app: &mut App, ui: &mut Ui) {
     let Some(crate::backend::Channels { list, current, epoch }) = &app.channels else { return };
     // A brand channel often has the account's name: the handle, or "No channel" (as
     // YouTube's switcher says), tells them apart.
@@ -3172,10 +3172,10 @@ fn settings_videos(app: &mut App, ui: &mut Ui) {
         });
         divider(ui);
         setting_row(ui, tr!("settings-video-quality"), Some(tr!("settings-video-quality-desc")), |ui| {
-            let label = |h: u32| format!("{h}p");
-            let btn = dropdown_button(ui, &label(app.video_quality), 120.0, tr!("settings-video-quality"));
+            let label = super::nowplaying::quality_label;
+            let btn = dropdown_button(ui, &label(app.video_quality), 140.0, tr!("settings-video-quality"));
             widgets::menu_popup(&btn).show(|ui| {
-                widgets::menu_body(ui, 120.0);
+                widgets::menu_body(ui, 140.0);
                 for h in super::VIDEO_QUALITIES {
                     if option_row(ui, &label(h), h == app.video_quality).clicked() {
                         super::nowplaying::set_video_quality(app, h);

@@ -649,7 +649,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     let mut mode_pick: Option<super::AppMode> = None;
     if collapsed && !item.rail_labels {
         let next_m = if app.app_mode == super::AppMode::YouTube { super::AppMode::Music } else { super::AppMode::YouTube };
-        let label = if next_m == super::AppMode::YouTube { "ErlikTube Moduna Geç" } else { "ErlikMusic Moduna Geç" };
+        let label = if next_m == super::AppMode::YouTube { crate::tr!("yt-switch-to-tube") } else { crate::tr!("yt-switch-to-music") };
         let sresp = ui.interact(switch_r, ui.scope_id().with("mode-toggle-rail"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label);
         ui.painter().rect_filled(switch_r, egui::CornerRadius::same(8), theme::glass(if sresp.hovered() { 0.14 } else { 0.08 }));
         let g = if app.app_mode == super::AppMode::YouTube { icon::MUSIC } else { icon::PLAY };
@@ -751,13 +751,32 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     };
     if app.app_mode == super::AppMode::YouTube {
         use crate::ytweb::YtLibKind;
-        nav(ui, icon::HOUSE, "Ana Sayfa", Page::YtHome, p == Page::YtHome, &mut go_to);
+        nav(ui, icon::HOUSE, crate::tr!("settings-home"), Page::YtHome, p == Page::YtHome, &mut go_to);
         nav(ui, icon::PLAY, "Shorts", Page::YtShorts(String::new()), matches!(p, Page::YtShorts(_)), &mut go_to);
-        nav(ui, icon::USERS, "Abonelikler", Page::YtSubscriptions, p == Page::YtSubscriptions, &mut go_to);
-        nav(ui, icon::HISTORY, "Geçmiş", Page::YtLibrary(YtLibKind::History), p == Page::YtLibrary(YtLibKind::History), &mut go_to);
-        nav(ui, icon::COMPASS, "Daha Sonra İzle", Page::YtLibrary(YtLibKind::WatchLater), p == Page::YtLibrary(YtLibKind::WatchLater), &mut go_to);
-        nav(ui, icon::HEART, "Beğenilenler", Page::YtLibrary(YtLibKind::Liked), p == Page::YtLibrary(YtLibKind::Liked), &mut go_to);
-        nav(ui, icon::LIST_MUSIC, "Listeler", Page::YtLibrary(YtLibKind::Playlists), p == Page::YtLibrary(YtLibKind::Playlists), &mut go_to);
+        nav(ui, icon::USERS, crate::tr!("yt-nav-subscriptions"), Page::YtSubscriptions, p == Page::YtSubscriptions, &mut go_to);
+        let own_selected = app.yt_state.my_channel_id.as_deref().is_some_and(|cid| matches!(&p, Page::YtChannel(cur) if cur == cid));
+        if let Some(cid) = app.yt_state.my_channel_id.clone() {
+            nav(ui, icon::USER, crate::tr!("yt-nav-your-channel"), Page::YtChannel(cid), own_selected, &mut go_to);
+        } else {
+            // Virtual target handled right below if clicked before my_channel_id arrives
+            let was_none = go_to.is_none();
+            nav(ui, icon::USER, crate::tr!("yt-nav-your-channel"), Page::YtChannel(String::new()), false, &mut go_to);
+            if was_none && matches!(&go_to, Some(Page::YtChannel(s)) if s.is_empty()) {
+                go_to = None;
+                if !app.logged_in {
+                    app.toast(crate::tr!("yt-nav-your-channel-sign-in"));
+                    app.settings_tab = super::pages::SettingsTab::Account;
+                    app.settings_open = true;
+                } else {
+                    app.yt_state.open_my_channel_pending = true;
+                    app.backend.request(crate::backend::Req::YtMyChannel);
+                }
+            }
+        }
+        nav(ui, icon::HISTORY, crate::tr!("nav-history"), Page::YtLibrary(YtLibKind::History), p == Page::YtLibrary(YtLibKind::History), &mut go_to);
+        nav(ui, icon::COMPASS, crate::tr!("yt-nav-watch-later"), Page::YtLibrary(YtLibKind::WatchLater), p == Page::YtLibrary(YtLibKind::WatchLater), &mut go_to);
+        nav(ui, icon::HEART, crate::tr!("yt-nav-liked-videos"), Page::YtLibrary(YtLibKind::Liked), p == Page::YtLibrary(YtLibKind::Liked), &mut go_to);
+        nav(ui, icon::LIST_MUSIC, crate::tr!("nav-playlists"), Page::YtLibrary(YtLibKind::Playlists), p == Page::YtLibrary(YtLibKind::Playlists), &mut go_to);
     } else {
         nav(ui, icon::HOUSE, crate::tr!("settings-home"), Page::Home, p == Page::Home, &mut go_to);
         nav(ui, icon::COMPASS, crate::tr!("nav-explore"), Page::Explore, matches!(p, Page::Explore | Page::NewReleases | Page::Mood(_)), &mut go_to);
@@ -2725,7 +2744,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         super::pages::play_on_menu(app, opened, popup, 320.0);
     }
     if pip_btn_on {
-        if right_btn(ui, icon::MAXIMIZE_2, "Pop-Out Video (PiP)", app.pip_popup_open).clicked() {
+        if right_btn(ui, icon::MAXIMIZE_2, crate::tr!("yt-popout-pip-btn"), app.pip_popup_open).clicked() {
             app.pip_popup_open = !app.pip_popup_open;
         }
     }
