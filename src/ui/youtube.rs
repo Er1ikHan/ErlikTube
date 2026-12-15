@@ -1596,6 +1596,19 @@ fn watch_player(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatchD
         }
     });
 
+    // Keep a slim progress indicator visible even while the controls are hidden.
+    if ov_alpha <= 0.02 {
+        let pos = app.current_at().as_secs_f32();
+        let total = app.audio.status.duration().map(|d| d.as_secs_f32()).or_else(|| track.duration.map(|d| d as f32)).unwrap_or(0.0);
+        let frac = if total > 0.0 { (pos / total).clamp(0.0, 1.0) } else { 0.0 };
+        let line = Rect::from_min_max(pos2(stage_rect.left() + 12.0, stage_rect.bottom() - 4.0), pos2(stage_rect.right() - 12.0, stage_rect.bottom() - 1.0));
+        ui.painter().rect_filled(line, CornerRadius::same(2), Color32::from_rgba_unmultiplied(255, 255, 255, 75));
+        if frac > 0.0 {
+            let played = Rect::from_min_max(line.min, pos2(line.left() + line.width() * frac, line.bottom()));
+            ui.painter().rect_filled(played, CornerRadius::same(2), Color32::from_rgb(255, 28, 48));
+        }
+    }
+
     if ov_alpha > 0.02 {
         ui.painter().rect_filled(
             overlay_r,

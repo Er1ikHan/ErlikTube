@@ -3794,19 +3794,19 @@ impl Backend {
         let vd = self.api.visitor_data(false).await.unwrap_or_default();
         let bytes = match innertube::video_stream(&http, &track.id, &vd, max_height.into()).await {
             Ok(vstream) => {
-                let astream = match innertube::audio_stream(&http, &track.id, &vd, Want::Aac).await {
-                    Ok(s) => s,
-                    Err(_) => innertube::ios_producer_audio_stream(&http, &track.id, &vd).await?,
+                let (astream, audio_ua) = match innertube::audio_stream(&http, &track.id, &vd, Want::Aac).await {
+                    Ok(s) => (s, innertube::UA),
+                    Err(_) => (innertube::ios_producer_audio_stream(&http, &track.id, &vd).await?, innertube::IOS_PRODUCER_UA),
                 };
                 let (v_bytes, a_bytes) = tokio::try_join!(
-                    crate::mp4mux::fetch_chunked(&http, &vstream.url, vstream.size),
-                    crate::mp4mux::fetch_chunked(&http, &astream.url, astream.size),
+                    crate::mp4mux::fetch_chunked(&http, &vstream.url, vstream.size, vstream.user_agent),
+                    crate::mp4mux::fetch_chunked(&http, &astream.url, astream.size, audio_ua),
                 )?;
                 tokio::task::spawn_blocking(move || crate::mp4mux::mux_mp4(&v_bytes, &a_bytes)).await??
             }
             Err(_) => {
                 let (url, size) = innertube::progressive_mp4(&http, &track.id, &vd).await?;
-                crate::mp4mux::fetch_chunked(&http, &url, size).await?
+                crate::mp4mux::fetch_chunked(&http, &url, size, innertube::UA).await?
             }
         };
 

@@ -1098,6 +1098,7 @@ fn spawn_fragment_prefetcher(
     fragments: Vec<Fragment>,
     url: String,
     http: reqwest::Client,
+    user_agent: &'static str,
     stop: Arc<AtomicBool>,
     seek_req: Arc<Mutex<(u64, usize)>>,
 ) -> crossbeam_channel::Receiver<(usize, u64, anyhow::Result<Vec<u8>>)> {
@@ -1120,7 +1121,7 @@ fn spawn_fragment_prefetcher(
                     continue;
                 }
                 let f = fragments[cursor];
-                let mut dl = Download { rt: &rt, http: &http, url: &url, from: f.offset, to: f.offset + f.size as u64 - 1, resp: None, tries: 0 };
+                let mut dl = Download { rt: &rt, http: &http, url: &url, user_agent, from: f.offset, to: f.offset + f.size as u64 - 1, resp: None, tries: 0 };
                 let mut bytes = Vec::with_capacity(f.size as usize);
                 let res = loop {
                     if stop.load(Ordering::Relaxed) || seek_req.lock().unwrap().0 != epoch {
@@ -1162,7 +1163,7 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
     // One for all of the video's requests: once on the second host, each goes there.
     let url = RefCell::new(stream.url.clone());
     // The header and the index after it, in one request.
-    let start = Download { rt: &rt, http, url: &url, from: 0, to: stream.index.1, resp: None, tries: 0 }.all()?;
+    let start = Download { rt: &rt, http, url: &url, user_agent: stream.user_agent, from: 0, to: stream.index.1, resp: None, tries: 0 }.all()?;
     let head = start.get(..=stream.init_end as usize).ok_or_else(|| anyhow::anyhow!("short header"))?;
     let index = start.get(stream.index.0 as usize..).ok_or_else(|| anyhow::anyhow!("short index"))?;
     let track = parse_track(find(head, &["moov"]).ok_or_else(|| anyhow::anyhow!("no moov"))?).ok_or_else(|| anyhow::anyhow!("not H.264 in MP4"))?;
@@ -1181,7 +1182,7 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
         }
     }
     let _dl_guard = StopGuard(dl_stop.clone());
-    let rx = spawn_fragment_prefetcher(fragments.clone(), url.into_inner(), http.clone(), dl_stop, seek_req.clone());
+    let rx = spawn_fragment_prefetcher(fragments.clone(), url.into_inner(), http.clone(), stream.user_agent, dl_stop, seek_req.clone());
 
     let ready_cap = if stream.height >= 2160 { 6 } else if stream.height >= 1440 { 12 } else { READY };
     let mut next = start_frag;
@@ -1329,6 +1330,7 @@ struct Download<'a> {
     rt: &'a tokio::runtime::Runtime,
     http: &'a reqwest::Client,
     url: &'a RefCell<String>,
+    user_agent: &'static str,
     from: u64,
     to: u64,
     resp: Option<reqwest::Response>,
@@ -1346,7 +1348,7 @@ impl Download<'_> {
             let got = self.rt.block_on(async {
                 if self.resp.is_none() {
                     let url = format!("{}&range={at}-{}", self.url.borrow(), self.to);
-                    self.resp = Some(self.http.get(&url).header("User-Agent", crate::innertube::UA).timeout(Duration::from_secs(30)).send().await?.error_for_status()?);
+                    self.resp = Some(self.http.get(&url).header("User-Agent", self.user_agent).timeout(Duration::from_secs(30)).send().await?.error_for_status()?);
                 }
                 anyhow::Ok(self.resp.as_mut().expect("just set").chunk().await?)
             });
@@ -1356,7 +1358,13 @@ impl Download<'_> {
                     return Ok(true);
                 }
                 // Ended short: ask for the rest.
-                Ok(None) => self.resp = None,
+                Ok(None) => {
+                    self.resp = None;
+                    self.tries += 1;
+                    if self.tries >= 3 {
+                        anyhow::bail!("video range ended before all bytes arrived");
+                    }
+                },
                 Err(e) => {
                     self.resp = None;
                     // Not a try lost: the first host was never going to answer.
@@ -1591,10 +1599,30 @@ mod tests {
             .build()
             .unwrap();
         let url = RefCell::new(format!("http://rr4---sn-first.googlevideo.com:{port}/videoplayback?mn=sn-first,sn-second&fvip=2"));
-        let download = || Download { rt: &rt, http: &http, url: &url, from: 0, to: 2, resp: None, tries: 0 };
+        let download = || Download { rt: &rt, http: &http, url: &url, user_agent: crate::innertube::UA, from: 0, to: 2, resp: None, tries: 0 };
         assert_eq!(download().all().unwrap(), b"abc");
         assert!(url.borrow().contains("//rr2---sn-second.googlevideo.com:"));
         assert_eq!(download().all().unwrap(), b"abc");
+    }
+
+    #[test]
+    fn an_empty_video_range_stops_retrying() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let _ = socket.read(&mut [0; 4096]);
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = RefCell::new(format!("http://{addr}/video?x=1"));
+        let download = Download { rt: &rt, http: &http, url: &url, user_agent: crate::innertube::UA, from: 0, to: 2, resp: None, tries: 0 };
+        assert!(download.all().unwrap_err().to_string().contains("ended before all bytes arrived"));
+        server.join().unwrap();
     }
 
     fn track() -> Track {

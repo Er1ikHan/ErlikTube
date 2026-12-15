@@ -796,12 +796,12 @@ pub fn mux_mp4(video_mp4: &[u8], audio_mp4: &[u8]) -> anyhow::Result<Vec<u8>> {
 
 /// Download a potentially throttled URL in 2 MiB ranged chunks (with full-GET fallback
 /// when content length is unknown).
-pub async fn fetch_chunked(http: &reqwest::Client, url: &str, known_size: u64) -> anyhow::Result<Vec<u8>> {
+pub async fn fetch_chunked(http: &reqwest::Client, url: &str, known_size: u64, user_agent: &str) -> anyhow::Result<Vec<u8>> {
     const CHUNK: u64 = 2 * 1024 * 1024;
     if known_size == 0 {
         let resp = http
             .get(url)
-            .header("User-Agent", crate::webmusic::UA)
+            .header("User-Agent", user_agent)
             .timeout(std::time::Duration::from_secs(60))
             .send()
             .await?
@@ -823,7 +823,7 @@ pub async fn fetch_chunked(http: &reqwest::Client, url: &str, known_size: u64) -
         for _ in 0..3 {
             match http
                 .get(range_url.as_ref())
-                .header("User-Agent", crate::webmusic::UA)
+                .header("User-Agent", user_agent)
                 .timeout(std::time::Duration::from_secs(30))
                 .send()
                 .await
@@ -852,6 +852,26 @@ pub async fn fetch_chunked(http: &reqwest::Client, url: &str, known_size: u64) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunk_download_uses_the_resolving_clients_user_agent() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut bytes = [0; 4096];
+            let n = socket.read(&mut bytes).unwrap();
+            let request = String::from_utf8_lossy(&bytes[..n]).to_ascii_lowercase();
+            assert!(request.contains("user-agent: resolving-client"));
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc").unwrap();
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/video?x=1");
+        assert_eq!(rt.block_on(fetch_chunked(&http, &url, 3, "resolving-client")).unwrap(), b"abc");
+        server.join().unwrap();
+    }
 
     fn mk_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut v = Vec::new();

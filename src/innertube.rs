@@ -197,6 +197,8 @@ fn hls_segments(media: &str) -> (Vec<(f64, String)>, f64) {
 #[derive(Clone, Debug, PartialEq)]
 pub struct VideoStream {
     pub url: String,
+    /// User agent of the client that resolved this URL.
+    pub user_agent: &'static str,
     pub width: u32,
     pub height: u32,
     /// Last byte of the header.
@@ -258,6 +260,7 @@ fn pick_video_with_codecs(formats: &[Value], max_height: u64, allow_av1: bool, a
     let size = chosen["contentLength"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
     Some(VideoStream {
         url: chosen["url"].as_str()?.to_owned(),
+        user_agent: UA,
         width: chosen["width"].as_u64()? as u32,
         height: chosen["height"].as_u64()? as u32,
         init_end,
@@ -277,7 +280,8 @@ pub async fn video_stream(http: &reqwest::Client, video_id: &str, visitor_data: 
         match player_with(http, video_id, visitor_data, client).await {
             Ok(resp) => {
                 let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
-                if let Some(stream) = pick_video(formats, max_height) {
+                if let Some(mut stream) = pick_video(formats, max_height) {
+                    stream.user_agent = client.ua;
                     return Ok(stream);
                 }
                 last_err = Some(anyhow::anyhow!("no supported MP4 video in {} player response", client.name));
