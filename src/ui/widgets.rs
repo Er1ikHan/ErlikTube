@@ -1535,6 +1535,10 @@ pub fn song_hidden(ctx: &egui::Context, id: &str) -> bool {
     ctx.data(|d| d.get_temp::<std::sync::Arc<std::collections::HashSet<String>>>(egui::Id::unique("hidden-tracks"))).is_some_and(|h| h.contains(id))
 }
 
+pub fn is_youtube_mode(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("yt-app-mode")).unwrap_or(false))
+}
+
 /// `remove`: the song's row in your own playlist, when the song can come out. `queued`:
 /// where it is in the queue, for a row of the queue's own.
 pub fn song_menu(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, remove: Option<&PlaylistRemove>, queued: Option<usize>, acts: &mut Vec<Action>) {
@@ -1544,6 +1548,70 @@ pub fn song_menu(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, remov
 
 /// The song menu's items, for menus that add their own (now playing's options).
 pub fn song_actions(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, remove: Option<&PlaylistRemove>, queued: Option<usize>, acts: &mut Vec<Action>) {
+    if is_youtube_mode(ui.ctx()) {
+        if menu_row(ui, Some(icon::HEART), if liked { "Beğeniyi kaldır" } else { "Videoyu beğen" }, true, liked.then_some(t)) {
+            acts.push(Action::Like(t.clone(), !liked));
+        }
+        if menu_action(ui, Some(icon::THUMBS_DOWN), "Videoyu beğenmedim") {
+            acts.push(Action::Dislike(t.clone()));
+        }
+        if menu_action(ui, Some(icon::HISTORY), "Daha Sonra İzle'ye Kaydet") {
+            acts.push(Action::YtWatchLater(t.id.clone()));
+        }
+        if menu_action(ui, Some(icon::LIST_PLUS), crate::tr!("ui-add-playlist")) {
+            acts.push(Action::AddToPlaylist(vec![t.clone()]));
+        }
+        if menu_action(ui, Some(icon::COPY), crate::tr!("ui-copy-link")) {
+            acts.push(Action::Share(Target::Song(t.clone())));
+        }
+        if menu_action(ui, Some(icon::LINK), "Tarayıcıda aç") {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(format!("https://www.youtube.com/watch?v={}", t.id)));
+        }
+        if menu_action(ui, Some(icon::DOWNLOAD), "Videoyu İndir (MP4)") {
+            acts.push(Action::YtDownloadVideo(t.clone()));
+        }
+        match crate::downloads::file_for(t) {
+            Some(path) => {
+                if menu_action(ui, Some(icon::FOLDER_OPEN), crate::tr!("widget-show-in-folder")) {
+                    crate::downloads::show_file(&path);
+                }
+                if crate::downloads::path(&t.id).is_some() && menu_action(ui, Some(icon::TRASH_2), crate::tr!("widget-delete-download")) {
+                    acts.push(Action::DeleteDownload(t.clone()));
+                }
+            }
+            None => {
+                if menu_action(ui, Some(icon::HEADPHONES), "Sesi İndir") {
+                    acts.push(Action::Download(t.clone()));
+                }
+            }
+        }
+        menu_divider(ui);
+        if menu_action(ui, Some(icon::SKIP_FORWARD), crate::tr!("player-play-next")) {
+            acts.push(match queued {
+                Some(i) => Action::QueueNext(i),
+                None => Action::PlayNext(t.clone()),
+            });
+        }
+        match queued {
+            Some(i) => {
+                if menu_action(ui, Some(icon::LIST_MINUS), crate::tr!("ui-remove-queue")) {
+                    acts.push(Action::QueueRemove(i));
+                }
+            }
+            None => {
+                if menu_action(ui, Some(icon::LIST_MUSIC), crate::tr!("ui-add-queue")) {
+                    acts.push(Action::Enqueue(t.clone()));
+                }
+            }
+        }
+        if let Some(cid) = t.first_artist_id().filter(|id| id.starts_with("UC")) {
+            menu_divider(ui);
+            if menu_action(ui, Some(icon::USER), "Kanala git") {
+                acts.push(Action::Go(super::Page::YtChannel(cid.to_owned())));
+            }
+        }
+        return;
+    }
     if menu_row(ui, Some(icon::HEART), if liked { crate::tr!("ui-unlike") } else { crate::tr!("ui-like-song") }, true, liked.then_some(t)) {
         acts.push(Action::Like(t.clone(), !liked));
     }

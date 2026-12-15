@@ -478,7 +478,140 @@ pub async fn channel(api: &Api, channel_id: &str, tab: YtChannelTab, continuatio
         None => json!({ "browseId": channel_id, "params": tab.params() }),
     };
     let v = post(api, "browse", body, true).await?;
-    Ok(parse_channel(channel_id, tab, &v))
+    let mut page = parse_channel(channel_id, tab, &v);
+    if continuation.is_none() && tab == YtChannelTab::Videos && page.videos.is_empty() {
+        if let Ok(v2) = post(api, "browse", json!({ "browseId": channel_id }), true).await {
+            let alt = parse_channel(channel_id, tab, &v2);
+            if !alt.videos.is_empty() {
+                page.videos = alt.videos;
+                if page.continuation.is_none() {
+                    page.continuation = alt.continuation;
+                }
+            }
+            if page.shorts.is_empty() && !alt.shorts.is_empty() {
+                page.shorts = alt.shorts;
+            }
+            if page.subs.is_none() {
+                page.subs = alt.subs;
+            }
+            if page.avatar.is_none() {
+                page.avatar = alt.avatar;
+            }
+            if page.banner.is_none() {
+                page.banner = alt.banner;
+            }
+        }
+    }
+    Ok(page)
+}
+
+async fn get_signed_in(api: &Api, url: &str, referer: &str, query: &[(&str, &str)]) -> anyhow::Result<()> {
+    let account = api.account().ok_or_else(|| anyhow::anyhow!("sign in first"))?;
+    let req = crate::proxy::http()
+        .get(url)
+        .query(query)
+        .header("User-Agent", webmusic::UA)
+        .header("Origin", ORIGIN)
+        .header("X-Origin", ORIGIN)
+        .header("Referer", referer)
+        .timeout(Duration::from_secs(15));
+    let resp = account.sign(req, ORIGIN)?.send().await?;
+    let set_cookies: Vec<String> = resp
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(str::to_owned))
+        .collect();
+    if !set_cookies.is_empty() {
+        api.keep(&account, set_cookies.iter().map(String::as_str));
+    }
+    resp.error_for_status()?;
+    Ok(())
+}
+
+pub async fn report_play(api: &Api, video_id: &str, sts: Option<u32>) -> anyhow::Result<crate::ytm::Watchtime> {
+    let mut body = json!({
+        "videoId": video_id,
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+    });
+    if let Some(sts) = sts {
+        body["playbackContext"] = json!({"contentPlaybackContext": {"signatureTimestamp": sts}});
+    }
+    let player = post(api, "player", body, true).await?;
+    let tracking = &player["playbackTracking"];
+    let url = tracking["videostatsPlaybackUrl"]["baseUrl"]
+        .as_str()
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no youtube playback tracking URL ({})",
+                player["playabilityStatus"]["status"].as_str().unwrap_or("?")
+            )
+        })?;
+    let length_secs = player["videoDetails"]["lengthSeconds"].as_str().map(str::to_owned);
+    let cpn = crate::ytm::new_cpn();
+    let loc = api.locale();
+    let referer = format!("{ORIGIN}/watch?v={video_id}");
+    let mut query = vec![
+        ("ver", "2"),
+        ("c", "WEB"),
+        ("cver", WEB_CLIENT_VERSION),
+        ("cpn", cpn.as_str()),
+        ("el", "detailpage"),
+        ("hl", loc.hl),
+        ("cr", loc.gl),
+    ];
+    if let Some(len) = length_secs.as_deref() {
+        query.push(("len", len));
+    }
+    get_signed_in(api, url, &referer, &query).await?;
+    Ok(crate::ytm::Watchtime {
+        url: tracking["videostatsWatchtimeUrl"]["baseUrl"].as_str().map(str::to_owned),
+        cpn,
+        flush_at: tracking["videostatsScheduledFlushWalltimeSeconds"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default(),
+        flush_every: tracking["videostatsDefaultFlushIntervalSeconds"]
+            .as_u64()
+            .filter(|&s| s > 0)
+            .unwrap_or(40),
+        youtube: true,
+        video_id: video_id.to_owned(),
+        length_secs,
+    })
+}
+
+pub async fn report_watchtime(
+    api: &Api,
+    w: &crate::ytm::Watchtime,
+    from: f64,
+    to: f64,
+    elapsed: f64,
+    last: bool,
+) -> anyhow::Result<()> {
+    let Some(url) = &w.url else { return Ok(()) };
+    let (st, et, rt) = (format!("{from:.3}"), format!("{to:.3}"), format!("{elapsed:.3}"));
+    let referer = format!("{ORIGIN}/watch?v={}", w.video_id);
+    let mut query = vec![
+        ("ver", "2"),
+        ("c", "WEB"),
+        ("cver", WEB_CLIENT_VERSION),
+        ("cpn", w.cpn.as_str()),
+        ("el", "detailpage"),
+        ("cmt", et.as_str()),
+        ("st", st.as_str()),
+        ("et", et.as_str()),
+        ("rt", rt.as_str()),
+        ("state", if last { "paused" } else { "playing" }),
+    ];
+    if let Some(len) = w.length_secs.as_deref() {
+        query.push(("len", len));
+    }
+    if last {
+        query.push(("final", "1"));
+    }
+    get_signed_in(api, url, &referer, &query).await
 }
 
 pub async fn watch_next(api: &Api, video_id: &str) -> anyhow::Result<YtWatchData> {
@@ -777,12 +910,13 @@ fn video_from_lockup(l: &Value) -> Option<YtVideo> {
     let mut views = None;
     let mut published = None;
     if let Some(rows) = meta["metadata"]["contentMetadataViewModel"]["metadataRows"].as_array() {
+        let single_meta_row = rows.len() == 1 && (rows[0]["metadataParts"].as_array().is_some_and(|p| p.len() >= 2) || meta["image"].is_null());
         for (idx, row) in rows.iter().enumerate() {
             let parts: Vec<String> = row["metadataParts"]
                 .as_array()
                 .map(|p| p.iter().filter_map(|x| non_empty_text(&x["text"])).collect())
                 .unwrap_or_default();
-            if idx == 0 && channel.is_empty() {
+            if idx == 0 && !single_meta_row && channel.is_empty() {
                 if let Some(first) = parts.first() {
                     channel = first.clone();
                 }
@@ -1389,7 +1523,7 @@ fn find_subscribed_bool(v: &Value) -> Option<bool> {
 }
 
 fn parse_channel(channel_id: &str, tab: YtChannelTab, v: &Value) -> YtChannelPage {
-    let feed = parse_feed(v);
+    let mut feed = parse_feed(v);
     let mut playlists = Vec::new();
     let mut seen_p = HashSet::new();
     if tab == YtChannelTab::Playlists {
@@ -1415,12 +1549,41 @@ fn parse_channel(channel_id: &str, tab: YtChannelTab, v: &Value) -> YtChannelPag
         .last()
         .or_else(|| thumbs_of(&c4["banner"]).into_iter().last())
         .map(|t| t.url);
-    let subs = non_empty_text(&c4["subscriberCountText"]);
+    let mut subs = non_empty_text(&c4["subscriberCountText"]);
+    if subs.is_none()
+        && let Some(rows) = hdr["content"]["pageHeaderViewModel"]["metadata"]["contentMetadataViewModel"]["metadataRows"].as_array()
+    {
+        for row in rows {
+            if let Some(parts) = row["metadataParts"].as_array() {
+                for part in parts {
+                    if let Some(t) = non_empty_text(&part["text"]) {
+                        let low = t.to_lowercase();
+                        if low.contains("abone") || low.contains("subscriber") {
+                            subs = Some(t);
+                            break;
+                        }
+                    }
+                }
+            }
+            if subs.is_some() {
+                break;
+            }
+        }
+    }
     let subscribed = find_subscribed_bool(&v["header"]);
     let handle = meta["vanityChannelUrl"]
         .as_str()
         .and_then(|u| u.rsplit('/').next())
         .map(str::to_owned);
+
+    for vid in feed.videos.iter_mut().chain(feed.shorts.iter_mut()) {
+        if vid.channel.is_empty() {
+            vid.channel = name.clone();
+        }
+        if vid.channel_id.is_none() {
+            vid.channel_id = Some(channel_id.to_owned());
+        }
+    }
 
     YtChannelPage {
         id: channel_id.to_owned(),
@@ -2120,5 +2283,80 @@ mod tests {
         assert_eq!(page.videos.len(), 2);
         assert_eq!(page.videos[0].id, "vid11111111");
         assert_eq!(page.videos[1].id, "srt22222222");
+    }
+
+    #[test]
+    fn parse_channel_modern_page_header_and_lockup_videos() {
+        let sample = json!({
+            "header": {
+                "pageHeaderRenderer": {
+                    "pageTitle": "TestCreator",
+                    "content": {
+                        "pageHeaderViewModel": {
+                            "metadata": {
+                                "contentMetadataViewModel": {
+                                    "metadataRows": [
+                                        { "metadataParts": [{ "text": { "content": "@testcreator" } }] },
+                                        { "metadataParts": [{ "text": { "content": "15,8 B abone" } }, { "text": { "content": "120 video" } }] }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [
+                        {
+                            "tabRenderer": {
+                                "selected": true,
+                                "content": {
+                                    "richGridRenderer": {
+                                        "contents": [
+                                            {
+                                                "richItemRenderer": {
+                                                    "content": {
+                                                        "lockupViewModel": {
+                                                            "contentId": "6C-xmYnZ_Rc",
+                                                            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                                            "metadata": {
+                                                                "lockupMetadataViewModel": {
+                                                                    "title": { "content": "Channel Upload" },
+                                                                    "metadata": {
+                                                                        "contentMetadataViewModel": {
+                                                                            "metadataRows": [
+                                                                                {
+                                                                                    "metadataParts": [
+                                                                                        { "text": { "content": "142 Mn görüntüleme" } },
+                                                                                        { "text": { "content": "2 hafta önce" } }
+                                                                                    ]
+                                                                                }
+                                                                            ]
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        let ch = parse_channel("UC1234567890123456789012", YtChannelTab::Videos, &sample);
+        assert_eq!(ch.name, "TestCreator");
+        assert_eq!(ch.subs.as_deref(), Some("15,8 B abone"));
+        assert_eq!(ch.videos.len(), 1);
+        assert_eq!(ch.videos[0].channel, "TestCreator");
+        assert_eq!(ch.videos[0].channel_id.as_deref(), Some("UC1234567890123456789012"));
+        assert_eq!(ch.videos[0].views.as_deref(), Some("142 Mn görüntüleme"));
+        assert_eq!(ch.videos[0].published.as_deref(), Some("2 hafta önce"));
     }
 }

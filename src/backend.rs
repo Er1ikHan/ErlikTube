@@ -133,7 +133,7 @@ pub enum Req {
     /// the track, when it's a music video to play as its song version if one is found.
     /// `song`: the song version already playing for the music video `video_id` (picked up
     /// mid-song): played without a lookup, and the video if it won't.
-    Play { video_id: String, generation: u64, at: std::time::Duration, report: bool, song_of: Option<Track>, song: Option<Box<Track>> },
+    Play { video_id: String, generation: u64, at: std::time::Duration, report: bool, youtube: bool, song_of: Option<Track>, song: Option<Box<Track>> },
     /// A video's stream, for showing it: the tallest at most `max_height`.
     VideoStream { video_id: String, max_height: u32 },
     /// A song's music video, for Now playing's Song/Video switch.
@@ -197,6 +197,7 @@ pub enum Req {
     YtCaptionCues { video_id: String, vss_id: String, base_url: String, tlang: Option<String> },
     YtGenerateAiCaptions { video_id: String, start_secs: u32 },
     YtWatchLaterAdd { video_id: String },
+    YtDownloadVideo { track: Track, max_height: u32 },
 }
 
 impl Req {
@@ -269,6 +270,7 @@ impl Req {
             Req::YtShortsMore { .. } => "YouTube Shorts",
             Req::YtCaptions { .. } | Req::YtCaptionCues { .. } | Req::YtGenerateAiCaptions { .. } => "YouTube Altyazılar",
             Req::YtWatchLaterAdd { .. } => "Daha Sonra İzle",
+            Req::YtDownloadVideo { .. } => "Video İndirme (MP4)",
         }
     }
 
@@ -756,6 +758,7 @@ pub enum Resp {
     YtCaptionCues { video_id: String, vss_id: String, tlang: Option<String>, res: Result<Vec<crate::ytweb::YtCaptionCue>, String> },
     YtAiCaptionsStatus { video_id: String, status: Option<String>, cues: Option<Vec<crate::ytweb::YtCaptionCue>>, done: bool },
     YtWatchLaterAdded { res: Result<(), String> },
+    YtVideoDownloaded { title: String, path: PathBuf },
 }
 
 impl Resp {
@@ -1381,6 +1384,7 @@ pub struct Backend {
     batch: Arc<std::sync::Mutex<DownloadQueue>>,
     new_playlists: Arc<NewPlaylists>,
     stt_cancel: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
+    last_play_youtube: Arc<AtomicBool>,
 }
 
 impl Backend {
@@ -1408,7 +1412,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), refusals: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), stt_cancel: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), refusals: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), stt_cancel: Default::default(), last_play_youtube: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -2080,7 +2084,7 @@ impl Backend {
                     let (title, path) = saved?;
                     Resp::PlaylistExported { title, path }
                 }
-                Req::Play { video_id, generation, at, report, song_of, song } => match self.start_playback(&video_id, song_of.as_ref(), song.map(|t| *t), generation, at, report).await {
+                Req::Play { video_id, generation, at, report, youtube, song_of, song } => match self.start_playback(&video_id, song_of.as_ref(), song.map(|t| *t), generation, at, report, youtube).await {
                     Ok(()) => return Ok(None),
                     Err(e) => {
                         log::warn!("play {video_id}: {e:#}");
@@ -2450,6 +2454,10 @@ impl Backend {
                 Req::YtWatchLaterAdd { video_id } => {
                     let res = crate::ytweb::add_to_watch_later(api, &video_id).await.map_err(|e| format!("{e:#}"));
                     Resp::YtWatchLaterAdded { res }
+                }
+                Req::YtDownloadVideo { track, max_height } => {
+                    let path = self.download_yt_video_mp4(&track, max_height).await?;
+                    Resp::YtVideoDownloaded { title: track.title, path }
                 }
             }))
         }
@@ -2822,7 +2830,8 @@ impl Backend {
         Ok(())
     }
 
-    async fn start_playback(&self, listed: &str, song_of: Option<&Track>, carried: Option<Track>, generation: u64, at: std::time::Duration, report: bool) -> anyhow::Result<()> {
+    async fn start_playback(&self, listed: &str, song_of: Option<&Track>, carried: Option<Track>, generation: u64, at: std::time::Duration, report: bool, youtube: bool) -> anyhow::Result<()> {
+        self.last_play_youtube.store(youtube, Ordering::Relaxed);
         let t0 = std::time::Instant::now();
         // A music video plays as its song when one is found in time (or goes on as the
         // one it was). From here on, everything (prefetch, replay, history) goes by what
@@ -2947,8 +2956,8 @@ impl Backend {
         let seek = !at.is_zero();
         let shared2 = shared.clone();
         // Refused before it started: it opens again, from the next source in line.
-        let reopen = (self.clone(), listed.to_owned(), report);
-        let report = (report && self.is_logged_in() && reports_plays()).then(|| (self.clone(), video_id.to_owned()));
+        let reopen = (self.clone(), listed.to_owned(), report, youtube);
+        let report = (report && self.is_logged_in() && reports_plays()).then(|| (self.clone(), video_id.to_owned(), youtube));
         let open = move || -> anyhow::Result<crate::audio::TrackDecoder> {
             let mut d = stream::decoder(shared.clone(), seek)?;
             if seek {
@@ -2961,23 +2970,23 @@ impl Backend {
                 log::debug!("play gen {generation}: decoder ready at {at:?} in {:?}", t0.elapsed());
                 audio.send(AudioCmd::Start { generation, decoder, shared: shared2, at });
                 // Skipped past before it started: that one doesn't count.
-                if let Some((this, id)) = report.filter(|_| audio.status.wanted_gen.load(Ordering::Relaxed) == generation) {
-                    this.spawn_report_play(id, generation);
+                if let Some((this, id, yt)) = report.filter(|_| audio.status.wanted_gen.load(Ordering::Relaxed) == generation) {
+                    this.spawn_report_play(id, generation, yt);
                 }
             }
             Err(e) => match fallback {
                 Some((this, listed, report)) => {
                     log::warn!("{listed}'s song won't start ({e}); playing the music video");
                     let _ = tx.send(Resp::PlayingAs { generation, listed: listed.clone(), song: None });
-                    this.request(Req::Play { video_id: listed, generation, at, report, song_of: None, song: None });
+                    this.request(Req::Play { video_id: listed, generation, at, report, youtube, song_of: None, song: None });
                     wake();
                 }
                 // Each time a source more is passed over, so this ends: on a stream that
                 // plays, or on the error that none is left.
                 None if shared2.refusal_told() && !shared2.failure().is_some_and(|f| f.offer_backup) => {
-                    let (this, listed, report) = reopen;
+                    let (this, listed, report, yt) = reopen;
                     log::warn!("{listed} was refused before it started ({e}); opening it again");
-                    this.request(Req::Play { video_id: listed, generation, at, report, song_of: None, song: None });
+                    this.request(Req::Play { video_id: listed, generation, at, report, youtube: yt, song_of: None, song: None });
                 }
                 None => {
                     let (msg, offer_backup_at) = match shared2.failure() {
@@ -3101,7 +3110,8 @@ impl Backend {
             *self.current.lock().unwrap() = Some(cur);
         }
         if self.is_logged_in() && reports_plays() {
-            self.spawn_report_play(video_id, generation);
+            let yt = self.last_play_youtube.load(Ordering::Relaxed);
+            self.spawn_report_play(video_id, generation, yt);
         }
     }
 
@@ -3111,7 +3121,7 @@ impl Backend {
         }
     }
 
-    fn spawn_report_play(&self, id: String, generation: u64) {
+    fn spawn_report_play(&self, id: String, generation: u64, youtube: bool) {
         let this = self.clone();
         self.rt.spawn(async move {
             // The player request needs the current signatureTimestamp, or YouTube
@@ -3123,9 +3133,17 @@ impl Backend {
                     None
                 }
             };
-            match ytm::report_play(&this.api, &id, sts).await {
+            let res = if youtube {
+                crate::ytweb::report_play(&this.api, &id, sts).await
+            } else {
+                match ytm::report_play(&this.api, &id, sts).await {
+                    Ok(w) => Ok(w),
+                    Err(_) => crate::ytweb::report_play(&this.api, &id, sts).await,
+                }
+            };
+            match res {
                 Ok(w) => {
-                    log::debug!("reported play of {id}");
+                    log::debug!("reported play of {id} (youtube={youtube})");
                     this.report_watchtime(&id, generation, w).await;
                 }
                 Err(e) => log::warn!("couldn't report play of {id}: {e:#}"),
@@ -3166,7 +3184,12 @@ impl Backend {
                 return;
             }
             if at > from || gone {
-                if let Err(e) = ytm::report_watchtime(&self.api, &w, from, at, started.elapsed().as_secs_f64(), gone).await {
+                let res = if w.youtube {
+                    crate::ytweb::report_watchtime(&self.api, &w, from, at, started.elapsed().as_secs_f64(), gone).await
+                } else {
+                    ytm::report_watchtime(&self.api, &w, from, at, started.elapsed().as_secs_f64(), gone).await
+                };
+                if let Err(e) = res {
                     log::warn!("couldn't report listening time of {id}: {e:#}");
                 }
                 from = at;
@@ -3422,6 +3445,70 @@ impl Backend {
         }
         let path = tokio::task::spawn_blocking(move || crate::downloads::save(&t, &audio, duration_ms, loudness, cover, for_video, folder.as_ref())).await??;
         Ok((path, true))
+    }
+
+    /// Download a YouTube video as a standard `.mp4` (H.264 + AAC remuxed in pure Rust)
+    /// into the user's `Videos\ErlikTube` folder.
+    async fn download_yt_video_mp4(&self, track: &Track, max_height: u32) -> anyhow::Result<PathBuf> {
+        let http = self.http();
+        let vd = self.api.visitor_data(false).await.unwrap_or_default();
+        let bytes = match innertube::video_stream(&http, &track.id, &vd, max_height.into()).await {
+            Ok(vstream) => {
+                let astream = match innertube::audio_stream(&http, &track.id, &vd, Want::Aac).await {
+                    Ok(s) => s,
+                    Err(_) => innertube::ios_producer_audio_stream(&http, &track.id, &vd).await?,
+                };
+                let (v_bytes, a_bytes) = tokio::try_join!(
+                    crate::mp4mux::fetch_chunked(&http, &vstream.url, vstream.size),
+                    crate::mp4mux::fetch_chunked(&http, &astream.url, astream.size),
+                )?;
+                tokio::task::spawn_blocking(move || crate::mp4mux::mux_mp4(&v_bytes, &a_bytes)).await??
+            }
+            Err(_) => {
+                let (url, size) = innertube::progressive_mp4(&http, &track.id, &vd).await?;
+                crate::mp4mux::fetch_chunked(&http, &url, size).await?
+            }
+        };
+
+        let title = track.title.clone();
+        let id = track.id.clone();
+        let path = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+            let base = directories::UserDirs::new()
+                .and_then(|u| u.video_dir().map(std::path::Path::to_path_buf).or_else(|| Some(u.home_dir().join("Videos"))))
+                .unwrap_or_else(|| PathBuf::from("."));
+            let dir = base.join("ErlikTube");
+            std::fs::create_dir_all(&dir)?;
+
+            let mut clean: String = title
+                .chars()
+                .map(|c| match c {
+                    '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+                    c if c.is_control() => ' ',
+                    c => c,
+                })
+                .collect();
+            clean = clean.trim().trim_end_matches('.').to_owned();
+            if clean.is_empty() {
+                clean = id;
+            }
+            if clean.chars().count() > 110 {
+                clean = clean.chars().take(110).collect();
+            }
+
+            let mut dest = dir.join(format!("{clean}.mp4"));
+            let mut n = 2usize;
+            while dest.exists() {
+                dest = dir.join(format!("{clean} ({n}).mp4"));
+                n += 1;
+            }
+            let part = dest.with_extension("mp4.part");
+            std::fs::write(&part, &bytes)?;
+            std::fs::rename(&part, &dest)?;
+            Ok(dest)
+        })
+        .await??;
+        log::info!("saved MP4 video to {}", path.display());
+        Ok(path)
     }
 
     /// Queue the songs of an album, playlist or selection that aren't downloaded yet (see

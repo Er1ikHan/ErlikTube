@@ -1260,6 +1260,10 @@ impl App {
                     Err(e) => self.toast(format!("Daha Sonra İzle hatası: {e}")),
                 }
             }
+            Resp::YtVideoDownloaded { title, path } => {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or(&title);
+                self.toast(format!("MP4 indirildi: {name}"));
+            }
         }
     }
 

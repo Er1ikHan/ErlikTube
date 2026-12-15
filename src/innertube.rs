@@ -202,6 +202,7 @@ pub struct VideoStream {
     pub init_end: u64,
     /// First and last byte of the fragment index.
     pub index: (u64, u64),
+    pub size: u64,
 }
 
 /// The best of `formats` at most `max_height` tall. Of two as tall, the lower frame rate:
@@ -215,7 +216,8 @@ fn pick_video(formats: &[Value], max_height: u64) -> Option<VideoStream> {
         .max_by_key(|f| (f["height"].as_u64(), std::cmp::Reverse(f["fps"].as_u64())))
         .and_then(|f| {
             let (_, init_end) = range(&f["initRange"])?;
-            Some(VideoStream { url: f["url"].as_str()?.to_owned(), width: f["width"].as_u64()? as u32, height: f["height"].as_u64()? as u32, init_end, index: range(&f["indexRange"])? })
+            let size = f["contentLength"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
+            Some(VideoStream { url: f["url"].as_str()?.to_owned(), width: f["width"].as_u64()? as u32, height: f["height"].as_u64()? as u32, init_end, index: range(&f["indexRange"])?, size })
         })
 }
 
@@ -223,6 +225,21 @@ pub async fn video_stream(http: &reqwest::Client, video_id: &str, visitor_data: 
     let resp = player(http, video_id, visitor_data).await?;
     let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
     pick_video(formats, max_height).ok_or_else(|| anyhow::anyhow!("no H.264 video in visionOS player response"))
+}
+
+pub async fn progressive_mp4(http: &reqwest::Client, video_id: &str, visitor_data: &str) -> anyhow::Result<(String, u64)> {
+    let resp = player(http, video_id, visitor_data).await?;
+    let formats = resp["streamingData"]["formats"].as_array().map(Vec::as_slice).unwrap_or_default();
+    formats
+        .iter()
+        .filter(|f| f["mimeType"].as_str().is_some_and(|m| m.starts_with("video/mp4")))
+        .max_by_key(|f| f["height"].as_u64())
+        .and_then(|f| {
+            let url = f["url"].as_str()?.to_owned();
+            let size = f["contentLength"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
+            Some((url, size))
+        })
+        .ok_or_else(|| anyhow::anyhow!("no progressive MP4 stream found"))
 }
 
 /// A client the player is asked as, with the profile yt-dlp uses for it

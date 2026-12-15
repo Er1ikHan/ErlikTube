@@ -745,7 +745,15 @@ impl App {
         // A kept row uses the current preference even when its play starts partway in.
         let song_of = if carried.is_none() && (at.is_zero() || swap || kept) { self.song_of_current(&track) } else { None };
         self.playing_as = carried.clone().map(|song| PlayingAs { generation: self.generation, listed: track.id.clone(), song });
-        self.backend.request(Req::Play { video_id: track.id.clone(), generation: self.generation, at: from, report, song_of, song: carried.map(Box::new) });
+        self.backend.request(Req::Play {
+            video_id: track.id.clone(),
+            generation: self.generation,
+            at: from,
+            report,
+            youtube: self.app_mode == super::AppMode::YouTube,
+            song_of,
+            song: carried.map(Box::new),
+        });
         self.show_in_media(&shown);
         if self.app_mode == super::AppMode::Music
             && let Some(m) = &mut self.media

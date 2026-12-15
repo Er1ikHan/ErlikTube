@@ -41,6 +41,7 @@ mod listenbrainz;
 mod locale;
 mod lyrics;
 mod lyrics_cache;
+mod mp4mux;
 #[cfg(target_os = "macos")]
 mod macos;
 mod m4a;

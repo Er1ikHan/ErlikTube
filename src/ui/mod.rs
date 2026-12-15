@@ -338,6 +338,8 @@ pub enum Action {
     /// A song of your own playlist dragged to the gap between rows, if `id` is still at `from`.
     PlaylistMove { from: usize, gap: usize, id: String },
     Download(Track),
+    YtDownloadVideo(Track),
+    YtWatchLater(String),
     /// Download an album or playlist (fetched whole when the songs are `None`), or a
     /// selection (no target), by its name.
     DownloadMany(Option<Target>, String, Option<Vec<Track>>),
@@ -1859,6 +1861,7 @@ impl App {
         // An episode's show stands where a song's artist does; it opens as the playlist it is.
         let page = match page {
             Page::Artist(id) if crate::ytm::list_id(&id) != id => Page::Playlist(id),
+            Page::Artist(id) if self.app_mode == AppMode::YouTube && id.starts_with("UC") => Page::YtChannel(id),
             Page::Search(q) if self.app_mode == AppMode::YouTube => Page::YtSearch(q),
             p => p,
         };
@@ -2270,26 +2273,28 @@ impl App {
         }
     }
 
+    pub(super) fn show_yt_miniplayer(&self) -> bool {
+        !self.fullscreen
+            && !self.np_open
+            && self.app_mode == AppMode::YouTube
+            && !matches!(self.page, Page::YtWatch(_) | Page::YtShorts(_))
+            && self.current().is_some()
+    }
+
     pub(super) fn video_surface_active(&self) -> bool {
-        self.pip_popup_open || (matches!(self.page, Page::YtWatch(_) | Page::YtShorts(_)) && !self.yt_state.audio_only)
+        self.pip_popup_open || (!self.yt_state.audio_only && (matches!(self.page, Page::YtWatch(_) | Page::YtShorts(_)) || self.show_yt_miniplayer()))
     }
 
     pub(super) fn show_bottom_bar(&self) -> bool {
-        if self.fullscreen {
+        if self.fullscreen || self.app_mode == AppMode::YouTube {
             return false;
         }
-        match self.app_mode {
-            AppMode::Music => true,
-            AppMode::YouTube => !matches!(self.page, Page::YtWatch(_) | Page::YtShorts(_)) && self.current().is_some(),
-        }
+        true
     }
 
     fn bar_height(&self) -> f32 {
         if !self.show_bottom_bar() {
             return 0.0;
-        }
-        if self.app_mode == AppMode::YouTube {
-            return 66.0;
         }
         let c = &self.look().chrome;
         if c.player_bar == crate::preset::PlayerBar::Floating { c.bar_height + c.bar_margin[1] } else { c.bar_height }
@@ -2740,6 +2745,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("yt-app-mode"), self.app_mode == AppMode::YouTube));
         // Linux: links asked for this frame are opened with the session's own environment (see `open`).
         let _links = crate::open::DrainLinks(ctx.clone());
         self.shortcuts(&ctx);
@@ -2901,17 +2907,7 @@ impl eframe::App for App {
             bar
         });
         if self.show_bottom_bar() {
-            if self.app_mode == AppMode::YouTube {
-                let pages = theme::set_mode(&ctx, light);
-                let fill = shell::bar_fill(shell::flat_bar_color(self), look, app_style.bar_alpha.clamp(0.0, 1.0));
-                egui::Panel::bottom("yt-player")
-                    .resizable(false)
-                    .exact_size(66.0)
-                    .frame(egui::Frame::new().fill(fill).stroke(egui::Stroke::new(1.0, theme::glass(0.1))))
-                    .show_separator_line(false)
-                    .show(ui, |ui| youtube::mini_bar(self, ui, now));
-                theme::set_mode(&ctx, pages);
-            } else {
+            {
                 let pages = theme::set_mode(&ctx, bar_light);
                 let floating = look.chrome.player_bar == crate::preset::PlayerBar::Floating;
                 let bar_alpha = app_style.bar_alpha.clamp(0.0, 1.0);
@@ -3113,6 +3109,9 @@ impl eframe::App for App {
             self.restore_art();
         } else if self.cover_clip.is_some() {
             self.drop_cover_clip(now);
+        }
+        if self.show_yt_miniplayer() {
+            youtube::floating_miniplayer(self, &ctx, now);
         }
         theme::set_mode(&ctx, bar_light);
         self.draw_dialog(&ctx);

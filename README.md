@@ -20,9 +20,9 @@
   </p>
 </div>
 
-> **ErlikTube &amp; ErlikMusic Dual Mode (`v0.6.3-erlik`):**
-> **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** (**GPL-3.0**) temel alınarak **Er1ikHan** tarafından geliştirilen **ErlikTube**; **%100 native Rust / egui / OpenH264** **ErlikTube** (tam YouTube modu, kaydırılabilir dikey **Shorts** oynatıcı, yerel **Whisper AI Türkçe altyazı**, **CC** çeviri/stil menüsü, **Sinema Modu**, bağımsız her zaman üstte **Pop-Out PiP**, temiz **Sıra + Otomatik Oynat** yönetimi, sağ tık menüleri) ve **ErlikMusic** (YouTube Music, karaokeli şarkı sözleri, **ErlikLyrics SMTC izolasyonu**, çift modlu **Discord Rich Presence**) modlarını tek hafif masaüstü uygulamasında birleştirir.
-> - **ErlikTube Releases:** https://github.com/Er1ikHan/ErlikTube/releases · **Detaylar:** [ERLIKLYRICS.md](ERLIKLYRICS.md)
+> **ErlikTube &amp; ErlikMusic Dual Mode (`v0.7.3`):**
+> Built by **Er1ikHan** on top of **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** (**GPL-3.0**), **ErlikTube** combines **100% native Rust / egui / Windows Media Foundation &amp; OpenH264** **ErlikTube** (full YouTube mode, floating corner miniplayer, swipeable vertical **Shorts** viewer, **YouTube Watch History &amp; progress sync**, native **MP4 video downloads**, local **Whisper AI Turkish auto-captions**, **CC** style &amp; translation menu, **Theater Mode**, always-on-top **Pop-Out PiP**, YouTube-native **Queue + Autoplay**, context menus) and **ErlikMusic** (YouTube Music with karaoke synced lyrics, **ErlikLyrics SMTC isolation**, and dual-mode **Discord Rich Presence**) in a single lightweight desktop app with **1-click in-app auto-updates**.
+> - **ErlikTube Releases:** https://github.com/Er1ikHan/ErlikTube/releases · **Guide:** [ERLIKLYRICS.md](ERLIKLYRICS.md) · [🇹🇷 Türkçe Açıklama](#turkce-aciklama)
 > - **ErlikLyrics Mod (Modrinth):** https://modrinth.com/mod/erliklyrics · **GitHub:** https://github.com/Er1ikHan/ErlikLyrics
 
 <p align="center">
@@ -108,7 +108,7 @@ Most YouTube Music desktop apps are the website running in a hidden browser. ytm
 
 ## Installation
 
-Downloads for every platform are on the [latest release](https://github.com/grapedjuice/ytm-rs/releases/latest). Once installed, ytm-rs keeps itself up to date; you can turn this off, or switch to nightly builds, in **Settings › About › Updates**.
+Downloads for every platform are on the [latest release](https://github.com/Er1ikHan/ErlikTube/releases/latest). Once installed, ErlikTube keeps itself up to date automatically (`ErlikTube-setup-<version>.exe` / `ErlikTube-portable-<version>.zip`); you can turn this off in **Settings › About › Updates**.
 
 Free code signing for Windows provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org). See the [code signing policy](CODE_SIGNING.md).
 
@@ -198,8 +198,8 @@ Sign-ins are still kept by the system (Credential Manager, Keychain or your keyr
 You need the [Rust toolchain](https://rustup.rs/).
 
 ```sh
-git clone https://github.com/grapedjuice/ytm-rs.git
-cd ytm-rs
+git clone https://github.com/Er1ikHan/ErlikTube.git
+cd ErlikTube
 ```
 
 <details open>
@@ -336,3 +336,24 @@ Thanks to everyone who has sent code, features and fixes to ytm-rs.
 </p>
 
 See everyone on the [contributors page](https://github.com/grapedjuice/ytm-rs/graphs/contributors).
+
+---
+
+<a id="turkce-aciklama"></a>
+## 🇹🇷 Türkçe Açıklama — ErlikTube & ErlikMusic
+
+**Er1ikHan** tarafından **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** (**GPL-3.0**) temel alınarak geliştirilen **ErlikTube**, Electron veya gömülü tarayıcı olmadan **%100 native Rust / egui / rodio / Windows Media Foundation &amp; OpenH264** ile çalışan çift modlu masaüstü **YouTube (ErlikTube)** ve **YouTube Music (ErlikMusic)** istemcisidir.
+
+### Öne Çıkan Özellikler
+- **Tam Native YouTube Deneyimi (`ErlikTube` Modu):**
+  - Ana Sayfa (kategori çipleri + yenileme + ayrılmış normal videolar & Shorts rafı), Abonelikler (en üstte kanallar + videolar), Kitaplık (Geçmiş, Daha Sonra İzle, Beğenilenler, Oynatma Listeleri), tüm YouTube'u arayan Arama + YouTube yerel önerileri ve Kanal sayfaları (`Videolar`, `Shorts`, `Canlı`, `Oynatma Listeleri`).
+  - **YouTube Sağ Alt Köşe Mini Oynatıcı & Pop-Out PiP:** Videodan başka bir sekmeye geçince gerçek YouTube tarzı yüzen mini oynatıcı açılır; her zaman üstte duran **Pop-Out PiP** penceresi açıkken ana pencere gereksiz kare çizmez.
+  - **Sonsuz Dikey Shorts Oynatıcı:** Yukarı/aşağı kaydırma veya ok tuşlarıyla akıcı Shorts geçişi, beğeni/beğenmeme/altyazı ve otomatik devam yükleme.
+  - **Yerel Pure-Rust MP4 & Ses İndirme:** Seçili video kalitesinde H.264 + AAC akışlarını doğrudan `.mp4` olarak `Videolar\ErlikTube\` klasörüne veya şarkıları `.m4a`/`.opus` olarak `Müzik\ytm-rs\` klasörüne indirir.
+  - **YouTube İzleme Geçmişi Senkronizasyonu:** Hem normal videoları hem Shorts izlemelerini Google hesabınızın YouTube geçmişine ve kaldığınız süreye işler.
+  - **Akıllı Altyazı (CC) & Yerel Whisper AI Türkçe Üretim:** YouTube resmi altyazıları + Google çevirisi veya yerel `whisper.cpp` (CUDA/CPU) ile otomatik Türkçe altyazı üretimi ve stil özelleştirme.
+  - **Tek Tıkla Uygulama İçi Güncelleme:** Windows kurulumu (`ErlikTube-setup-<sürüm>.exe`) ve portable paket (`ErlikTube-portable-<sürüm>.zip`) yeni sürümleri otomatik algılayıp tek tıkla günceller.
+- **YouTube Music (`ErlikMusic`) & ErlikLyrics Uyumluluğu:**
+  - Senkronize karaoke sözler, 30+ tema, 10 bant ekolayzır, SponsorBlock, Spotify aktarımı, AirPlay, Last.fm/ListenBrainz, çift modlu **Discord Rich Presence** ve Minecraft **ErlikLyrics** modu ile tam SMTC uyumluluğu.
+  - **ErlikTube Sürümleri:** https://github.com/Er1ikHan/ErlikTube/releases
+  - **ErlikLyrics Modu (Modrinth):** https://modrinth.com/mod/erliklyrics · **GitHub:** https://github.com/Er1ikHan/ErlikLyrics

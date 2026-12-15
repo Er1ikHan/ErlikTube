@@ -2261,6 +2261,9 @@ pub async fn report_play(api: &Api, video_id: &str, sts: Option<u32>) -> anyhow:
         cpn,
         flush_at: arr(&tracking["videostatsScheduledFlushWalltimeSeconds"]).iter().filter_map(Value::as_u64).collect(),
         flush_every: tracking["videostatsDefaultFlushIntervalSeconds"].as_u64().filter(|&s| s > 0).unwrap_or(40),
+        youtube: false,
+        video_id: video_id.to_owned(),
+        length_secs: None,
     })
 }
 
@@ -2274,11 +2277,18 @@ fn report_play_body(video_id: &str, sts: Option<u32>) -> Value {
 
 /// One play's listening-time reports: where they go and when the web player sends them.
 pub struct Watchtime {
-    url: Option<String>,
-    cpn: String,
+    pub(crate) url: Option<String>,
+    pub(crate) cpn: String,
     /// Seconds after the start for the first reports (10, 20, 30), then one every `flush_every`.
     pub flush_at: Vec<u64>,
     pub flush_every: u64,
+    pub(crate) youtube: bool,
+    pub(crate) video_id: String,
+    pub(crate) length_secs: Option<String>,
+}
+
+pub(crate) fn new_cpn() -> String {
+    cpn()
 }
 
 /// Report the stretch of the song played since the last report, `from`..`to` seconds

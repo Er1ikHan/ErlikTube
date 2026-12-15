@@ -353,7 +353,7 @@ impl App {
                 }
             }
             Action::Share(target) => {
-                self.share_pending = Some(share_url(&target, self.youtube_links));
+                self.share_pending = Some(share_url(&target, self.youtube_links || self.app_mode == super::AppMode::YouTube));
                 self.toast(crate::tr!("status-link-copied"));
             }
             Action::Pin(id, on) => {
@@ -374,6 +374,20 @@ impl App {
                 // The song version playing for a music video: that video plays the file too.
                 let for_video = if self.playing_as().is_some_and(|s| s.id == track.id && !s.has_video()) { self.current_id().map(str::to_owned) } else { None };
                 self.backend.request(Req::Download { track, for_video });
+            }
+            Action::YtDownloadVideo(track) => {
+                self.toast(format!("MP4 indiriliyor: {}…", track.title));
+                self.backend.request(Req::YtDownloadVideo {
+                    track,
+                    max_height: self.video_quality,
+                });
+            }
+            Action::YtWatchLater(video_id) => {
+                if !self.logged_in {
+                    self.toast("Daha Sonra İzle için Google hesabınızla giriş yapın.");
+                } else {
+                    self.backend.request(Req::YtWatchLaterAdd { video_id });
+                }
             }
             Action::DownloadMany(target, title, tracks) => {
                 if self.keep_downloaded_playlists
