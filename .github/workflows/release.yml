@@ -3,10 +3,10 @@ name: Release
 # Builds an installer and a portable download for every platform from the tagged source:
 # Windows (setup exe and portable zip, x64 and ARM64), Linux (install.sh tarball, .deb, .rpm, AppImage,
 # portable tarball, and an Arch .pkg.tar.zst when it builds) and macOS (disk image and portable zip, Apple silicon and Intel), then attaches them all to the GitHub release for that tag.
-# Releases are written as drafts (with notes) and published here only once every
-# file is attached, so the app's updater, which reads the published releases, never
-# sees one without them. If no release exists yet, one is created as a draft to be
-# given notes and published after all required builds succeed. A published release becomes GitHub's latest
+# Releases are drafted until both Windows installers and portable packages are attached.
+# Linux, Arch and macOS builds remain independent and are attached afterwards when available,
+# so a runner shortage on another platform cannot block Windows updates.
+# A published release becomes GitHub's latest
 # release, the one copies before 2.0.3 read, unless the repository variable
 # HOLD_LATEST is set: then 2.0.3 stays it, to bring 2.0.2 back to 0.x.
 #
@@ -442,27 +442,32 @@ jobs:
             out/ytm-rs-portable-${{ env.VERSION }}-macos-${{ matrix.arch }}.zip
           if-no-files-found: error
 
-  # Waits for the Arch package, but goes ahead without it if it failed.
+  # Publish only after both Windows architectures have completed.
   attach:
     if: >-
       !cancelled() && github.ref_type == 'tag' && needs.prepare.outputs.nightly == '' &&
-      needs.windows.result == 'success' && needs.linux.result == 'success' && needs.macos.result == 'success'
-    needs: [prepare, windows, linux, arch, macos]
+      needs.windows.result == 'success'
+    needs: [prepare, windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v5
         with:
           path: files
           merge-multiple: true
-          # Only the release artifacts, not the unsigned-* ones uploaded for SignPath.
-          pattern: "{windows-*,linux,arch,macos-*}"
+          # Never attach unsigned signing intermediates.
+          pattern: "windows-*"
 
       - name: Attach to release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           HOLD_LATEST: ${{ vars.HOLD_LATEST }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
+          for suffix in "" "-arm64"; do
+            test -s "files/ErlikTube-setup-${VERSION}${suffix}.exe"
+            test -s "files/ErlikTube-portable-${VERSION}${suffix}.zip"
+          done
           ls -l files
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" files/* --clobber
@@ -470,6 +475,31 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" files/* --draft --title "ErlikTube ${GITHUB_REF_NAME#v}" --generate-notes
             gh release edit "$GITHUB_REF_NAME" --draft=false --latest="$([ -n "$HOLD_LATEST" ] && echo false || echo true)"
+          fi
+
+  # Preserve other platforms without letting an unavailable runner block Windows.
+  attach-other-platforms:
+    if: >-
+      !cancelled() && github.ref_type == 'tag' && needs.prepare.outputs.nightly == '' &&
+      needs.attach.result == 'success' &&
+      (needs.linux.result == 'success' || needs.arch.result == 'success' || needs.macos.result == 'success')
+    needs: [prepare, attach, linux, arch, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: files
+          merge-multiple: true
+          pattern: "{linux,arch,macos-*}"
+      - name: Attach available platform packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shopt -s nullglob
+          files=(files/*)
+          if ((${#files[@]})); then
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
           fi
 
   nightly:
