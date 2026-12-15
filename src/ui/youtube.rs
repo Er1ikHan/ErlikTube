@@ -1010,6 +1010,7 @@ fn subscribed_channels_bar(app: &mut App, ui: &mut Ui, channels: &[YtChannelItem
         .corner_radius(CornerRadius::same(14))
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width().max(180.0));
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("Abone Olunan Kanallar ({})", channels.len())).font(theme::bold(16.5)).color(theme::text()));
                 if channels.len() > 8 {
@@ -1334,15 +1335,21 @@ pub(super) fn watch(app: &mut App, ui: &mut Ui, video_id: &str, _now: f64) {
         watch_player(app, ui, video_id, watch_data.as_ref(), true);
         ui.add_space(14.0);
         if wide {
+            let gap = 16.0;
             let total_w = ui.available_width();
-            let left_w = (total_w - right_w - 20.0).max(380.0);
+            let left_w = (total_w - right_w - gap).max(380.0);
+            let default_x = ui.spacing().item_spacing.x;
             ui.horizontal_top(|ui| {
-                ui.allocate_ui(vec2(left_w, ui.available_height()), |ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(vec2(left_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.x = default_x;
+                    ui.set_width(left_w);
                     ui.set_max_width(left_w);
                     watch_info(app, ui, video_id, watch_data.as_ref());
                 });
-                ui.add_space(16.0);
-                ui.allocate_ui(vec2(right_w, ui.available_height()), |ui| {
+                ui.allocate_ui_with_layout(vec2(right_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.x = default_x;
+                    ui.set_width(right_w);
                     ui.set_max_width(right_w);
                     watch_right_column(app, ui, watch_data.as_ref());
                 });
@@ -1353,17 +1360,23 @@ pub(super) fn watch(app: &mut App, ui: &mut Ui, video_id: &str, _now: f64) {
             watch_right_column(app, ui, watch_data.as_ref());
         }
     } else if wide {
+        let gap = 16.0;
         let total_w = ui.available_width();
-        let left_w = (total_w - right_w - 20.0).max(380.0);
+        let left_w = (total_w - right_w - gap).max(380.0);
+        let default_x = ui.spacing().item_spacing.x;
         ui.horizontal_top(|ui| {
-            ui.allocate_ui(vec2(left_w, ui.available_height()), |ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(vec2(left_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.x = default_x;
+                ui.set_width(left_w);
                 ui.set_max_width(left_w);
                 watch_player(app, ui, video_id, watch_data.as_ref(), false);
                 ui.add_space(12.0);
                 watch_info(app, ui, video_id, watch_data.as_ref());
             });
-            ui.add_space(16.0);
-            ui.allocate_ui(vec2(right_w, ui.available_height()), |ui| {
+            ui.allocate_ui_with_layout(vec2(right_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.x = default_x;
+                ui.set_width(right_w);
                 ui.set_max_width(right_w);
                 watch_right_column(app, ui, watch_data.as_ref());
             });
@@ -1670,34 +1683,38 @@ fn watch_info(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatchDat
 
     // Channel + Subscribe + Action Pills (Like / Dislike / Watch Later / Save to Playlist / Share / Open)
     let ch_id = wd.and_then(|d| d.video.as_ref()).and_then(|v| v.channel_id.clone()).or_else(|| track.first_artist_id().map(str::to_owned));
-    ui.horizontal_wrapped(|ui| {
-        if let Some(ch_av) = wd.and_then(|d| d.channel_avatar.as_deref()) {
-            let (ar, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
-            paint_thumb_16_9(ui, ar, ch_av, 17.0);
-        }
-        let ch_name = wd.and_then(|d| d.video.as_ref()).map(|v| v.channel.as_str()).filter(|s| !s.is_empty()).unwrap_or_else(|| {
-            track.artists.first().map(|a| a.name.as_str()).unwrap_or("YouTube")
-        });
-        if let Some(cid) = ch_id.clone() {
-            if ui.link(RichText::new(ch_name).font(theme::semibold(14.5))).clicked() {
-                app.actions.push(Action::Go(Page::YtChannel(cid)));
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), 0.0),
+        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+        |ui| {
+            if let Some(ch_av) = wd.and_then(|d| d.channel_avatar.as_deref()) {
+                let (ar, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                paint_thumb_16_9(ui, ar, ch_av, 17.0);
             }
-        } else {
-            ui.label(RichText::new(ch_name).font(theme::semibold(14.5)).color(theme::text()));
-        }
-        if let Some(subs) = wd.and_then(|d| d.subs.as_deref()) {
-            ui.label(RichText::new(format!("({subs})")).font(theme::regular(12.5)).color(theme::text_dim()));
-        }
-        if let Some(cid) = ch_id {
-            let subscribed = wd.and_then(|d| d.subscribed).unwrap_or(false);
-            let busy = app.subscriptions.busy();
-            ui.add_enabled_ui(!busy, |ui| {
-                if widgets::pill(ui, if subscribed { "Abone Olundu" } else { "Abone Ol" }, None, !subscribed).clicked() {
-                    app.actions.push(Action::YtSubscribe { channel_id: cid, on: !subscribed });
-                }
+            let ch_name = wd.and_then(|d| d.video.as_ref()).map(|v| v.channel.as_str()).filter(|s| !s.is_empty()).unwrap_or_else(|| {
+                track.artists.first().map(|a| a.name.as_str()).unwrap_or("YouTube")
             });
-        }
-    });
+            if let Some(cid) = ch_id.clone() {
+                if ui.link(RichText::new(ch_name).font(theme::semibold(14.5))).clicked() {
+                    app.actions.push(Action::Go(Page::YtChannel(cid)));
+                }
+            } else {
+                ui.label(RichText::new(ch_name).font(theme::semibold(14.5)).color(theme::text()));
+            }
+            if let Some(subs) = wd.and_then(|d| d.subs.as_deref()) {
+                ui.label(RichText::new(format!("({subs})")).font(theme::regular(12.5)).color(theme::text_dim()));
+            }
+            if let Some(cid) = ch_id {
+                let subscribed = wd.and_then(|d| d.subscribed).unwrap_or(false);
+                let busy = app.subscriptions.busy();
+                ui.add_enabled_ui(!busy, |ui| {
+                    if widgets::pill(ui, if subscribed { "Abone Olundu" } else { "Abone Ol" }, None, !subscribed).clicked() {
+                        app.actions.push(Action::YtSubscribe { channel_id: cid, on: !subscribed });
+                    }
+                });
+            }
+        },
+    );
 
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
@@ -1784,7 +1801,7 @@ fn watch_info(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatchDat
             .corner_radius(CornerRadius::same(10))
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
-                ui.set_min_width((box_r.width() - 24.0).max(100.0));
+                ui.set_width((box_r.width() - 24.0).max(100.0));
                 let shown: String = if app.yt_state.desc_expanded || desc.chars().count() <= 220 {
                     desc.to_owned()
                 } else {
@@ -1829,6 +1846,7 @@ fn watch_queue_panel(app: &mut App, ui: &mut Ui) {
         .corner_radius(CornerRadius::same(12))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width().max(180.0));
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Sıra").font(theme::semibold(15.5)).color(theme::text()));
                 if let Some(i) = cur {
@@ -2253,6 +2271,7 @@ fn shorts_shelf(app: &mut App, ui: &mut Ui, shorts: &[YtVideo]) {
         .corner_radius(CornerRadius::same(14))
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width().max(180.0));
             ui.horizontal(|ui| {
                 let (b_r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
                 ui.painter().circle_filled(b_r.center(), 11.0, Color32::from_rgb(255, 28, 48));
