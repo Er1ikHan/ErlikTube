@@ -6,7 +6,7 @@ name: Release
 # Releases are written as drafts (with notes) and published here only once every
 # file is attached, so the app's updater, which reads the published releases, never
 # sees one without them. If no release exists yet, one is created as a draft to be
-# given notes and published by hand. A published release becomes GitHub's latest
+# given notes and published after all required builds succeed. A published release becomes GitHub's latest
 # release, the one copies before 2.0.3 read, unless the repository variable
 # HOLD_LATEST is set: then 2.0.3 stays it, to bring 2.0.2 back to 0.x.
 #
@@ -19,7 +19,6 @@ name: Release
 # reads those; the latest release is never one of them. Only the newest few are kept.
 on:
   push:
-    branches: ["fix/video-stream-wip-20261215"]
     tags: ["v*"]
   schedule:
     # Off the hour: GitHub delays or drops scheduled runs near it.
