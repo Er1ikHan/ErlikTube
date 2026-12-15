@@ -760,8 +760,8 @@ impl App {
         let shown = carried.clone().unwrap_or_else(|| track.clone());
         self.audio.status.duration_ms.store(shown.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
         // A song running into the next crossfades (so does Next, when that's switched
-        // on); going back or picking a song cuts over.
-        self.audio.send(if self.handoff && from.is_zero() { AudioCmd::Handoff } else { AudioCmd::Stop });
+        // on); going back or picking a song cuts over. Video waits in silence.
+        self.audio.send(if !wait_for_video && self.handoff && from.is_zero() { AudioCmd::Handoff } else { AudioCmd::Stop });
         self.audio.send(AudioCmd::Warm);
         self.buffering = true;
         self.seek_drag = None;
@@ -1063,8 +1063,15 @@ impl App {
     }
 
     /// Stage the next track's decoder ahead of the current song's end for gapless handoff.
+    /// A video needs its picture before its audio, so it cannot be staged this way.
     pub(super) fn stage_next(&mut self, after: u64) {
-        if after != self.generation || !self.gapless || self.crossfade || self.jam.guest() || !self.audio.status.started(after) {
+        if after != self.generation
+            || !self.gapless
+            || self.crossfade
+            || self.jam.guest()
+            || (self.app_mode == super::AppMode::YouTube && !self.yt_state.audio_only)
+            || !self.audio.status.started(after)
+        {
             return;
         }
         // A-B repeat goes back before the end: no next song to fetch on every pass.
@@ -1096,6 +1103,7 @@ impl App {
         let repeat_one = self.repeats_one();
         let expected = self.gapless_next(repeat_one);
         let matches = self.gapless
+            && !(self.app_mode == super::AppMode::YouTube && !self.yt_state.audio_only)
             && !self.crossfade
             && !self.jam.guest()
             && staged.after == self.generation
