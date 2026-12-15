@@ -3308,6 +3308,17 @@ impl Backend {
         tokio::task::spawn_blocking(move || match open() {
             Ok(decoder) => {
                 log::debug!("play gen {generation}: decoder ready at {at:?} in {:?}", t0.elapsed());
+                // Keep audio silent until the video has a picture. A new play cancels this
+                // wait, so a slow or failed video cannot start a stale decoder later.
+                while audio.status.video_wait_gen.load(Ordering::Acquire) == generation
+                    && audio.status.wanted_gen.load(Ordering::Acquire) == generation
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                if audio.status.wanted_gen.load(Ordering::Acquire) != generation {
+                    shared2.cancel();
+                    return;
+                }
                 audio.send(AudioCmd::Start { generation, decoder, shared: shared2, at });
                 // Skipped past before it started: that one doesn't count.
                 if let Some((this, id, yt)) = report.filter(|_| audio.status.wanted_gen.load(Ordering::Relaxed) == generation) {
@@ -3792,7 +3803,8 @@ impl Backend {
     async fn download_yt_video_mp4(&self, track: &Track, max_height: u32) -> anyhow::Result<PathBuf> {
         let http = self.http();
         let vd = self.api.visitor_data(false).await.unwrap_or_default();
-        let bytes = match innertube::video_stream(&http, &track.id, &vd, max_height.into()).await {
+        let direct: anyhow::Result<Vec<u8>> = async {
+            match innertube::video_stream(&http, &track.id, &vd, max_height.into()).await {
             Ok(vstream) => {
                 let (astream, audio_ua) = match innertube::audio_stream(&http, &track.id, &vd, Want::Aac).await {
                     Ok(s) => (s, innertube::UA),
@@ -3802,11 +3814,25 @@ impl Backend {
                     crate::mp4mux::fetch_chunked(&http, &vstream.url, vstream.size, vstream.user_agent),
                     crate::mp4mux::fetch_chunked(&http, &astream.url, astream.size, audio_ua),
                 )?;
-                tokio::task::spawn_blocking(move || crate::mp4mux::mux_mp4(&v_bytes, &a_bytes)).await??
+                tokio::task::spawn_blocking(move || crate::mp4mux::mux_mp4(&v_bytes, &a_bytes)).await?
             }
             Err(_) => {
                 let (url, size) = innertube::progressive_mp4(&http, &track.id, &vd).await?;
-                crate::mp4mux::fetch_chunked(&http, &url, size, innertube::UA).await?
+                crate::mp4mux::fetch_chunked(&http, &url, size, innertube::UA).await
+            }
+            }
+        }.await;
+        let bytes = match direct {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                log::warn!("MP4 direct stream failed ({e:#}); trying a combined MP4 stream");
+                let session = self.api.account();
+                let cookie = session.as_ref().map_or("", |s| s.cookie.as_str());
+                let stream = ytdlp::resolve(&http, &self.data_dir, cookie, &track.id, ytdlp::Format::VideoMp4(max_height)).await?;
+                if let Some(session) = &session {
+                    self.api.keep(session, stream.replaced.iter().map(String::as_str));
+                }
+                crate::mp4mux::fetch_chunked(&http, &stream.url, stream.size, &stream.user_agent).await?
             }
         };
 

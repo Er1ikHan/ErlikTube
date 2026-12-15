@@ -514,6 +514,7 @@ struct Shared {
     frames: Mutex<VecDeque<Frame>>,
     stop: AtomicBool,
     failed: AtomicBool,
+    first_frame_ready: AtomicBool,
 }
 
 /// A video being decoded along with the audio. Stops when dropped.
@@ -526,6 +527,10 @@ pub struct Player {
 /// The clock video aligns with: heard audio (smooth position minus speaker latency).
 #[inline]
 fn video_clock(status: &AudioStatus) -> f64 {
+    let waiting = status.video_wait_gen.load(Ordering::Acquire);
+    if waiting != 0 && waiting == status.wanted_gen.load(Ordering::Acquire) {
+        return status.video_start_ms.load(Ordering::Relaxed) as f64 / 1000.0;
+    }
     status.position_smooth().saturating_sub(status.lyric_latency()).as_secs_f64()
 }
 
@@ -561,6 +566,11 @@ impl Player {
             due = frames.pop_front();
         }
         due
+    }
+
+    /// A first picture has been decoded, even if it is not yet due on the audio clock.
+    pub fn first_frame_ready(&self) -> bool {
+        self.shared.first_frame_ready.load(Ordering::Acquire)
     }
 
     /// It can't play: the picture stays.
@@ -1280,6 +1290,7 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
                     std::thread::sleep(Duration::from_millis(6));
                 }
                 shared.frames.lock().unwrap().push_back(frame);
+                shared.first_frame_ready.store(true, Ordering::Release);
                 if let Some((since, from)) = waiting_since.take() {
                     log::info!("video: picture {:.0} ms after starting at {from:.1} s", since.elapsed().as_secs_f64() * 1000.0);
                 }
@@ -1623,6 +1634,18 @@ mod tests {
         let download = Download { rt: &rt, http: &http, url: &url, user_agent: crate::innertube::UA, from: 0, to: 2, resp: None, tries: 0 };
         assert!(download.all().unwrap_err().to_string().contains("ended before all bytes arrived"));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn video_clock_waits_at_the_requested_start_until_audio_is_released() {
+        let status = AudioStatus::default();
+        status.wanted_gen.store(4, Ordering::Release);
+        status.position_ms.store(90_000, Ordering::Relaxed);
+        status.video_start_ms.store(12_000, Ordering::Relaxed);
+        status.video_wait_gen.store(4, Ordering::Release);
+        assert_eq!(video_clock(&status), 12.0);
+        status.video_wait_gen.store(0, Ordering::Release);
+        assert_eq!(video_clock(&status), 90.0);
     }
 
     fn track() -> Track {

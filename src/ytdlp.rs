@@ -64,6 +64,8 @@ pub enum Format {
     /// The Opus file (251), for a download saved as .opus; the AAC file where there's none.
     Opus,
     SafariHls,
+    /// A progressive MP4 with video and audio, for the video download fallback.
+    VideoMp4(u32),
 }
 
 pub struct Stream {
@@ -269,7 +271,7 @@ fn extractor_args(format: Format, version: Option<&str>) -> String {
     // Versions are dates (`2026.11.23`, nightlies add a time), so they sort as text.
     let variant = if version.is_some_and(|v| v < "2026.11.23") { "tv" } else { "" };
     match format {
-        Format::File | Format::Opus => format!("youtube:player_js_variant={variant}"),
+        Format::File | Format::Opus | Format::VideoMp4(_) => format!("youtube:player_js_variant={variant}"),
         Format::SafariHls => format!("youtube:player_client=web_safari;player_js_variant={variant}"),
     }
 }
@@ -311,6 +313,10 @@ fn run(bin: &Path, version: Option<&str>, runtime: Option<&str>, data_dir: &Path
     let mut cmd = Command::new(bin);
     let selector = selector(format);
     cmd.args(["--extractor-args", &extractor_args(format, version)]);
+    // Recent yt-dlp needs its official EJS component to resolve some video URLs.
+    if matches!(format, Format::VideoMp4(_)) {
+        cmd.args(["--remote-components", "ejs:github"]);
+    }
     // No colours, even if its own config asks for them: `warnings` reads its stderr.
     cmd.args(["--js-runtimes", "node", "--no-playlist", "--no-cache-dir", "--color", "never", "-f", &selector, "-j", "--cookies"])
         .arg(&jar)
@@ -411,6 +417,10 @@ fn selector(format: Format) -> String {
     match format {
         Format::File => AAC.to_owned(),
         Format::Opus => format!("251/bestaudio[acodec=opus]/{AAC}"),
+        Format::VideoMp4(max_height) => {
+            let cap = if max_height == 0 { String::new() } else { format!("[height<={max_height}]") };
+            format!("best[ext=mp4][vcodec!=none][acodec!=none]{cap}")
+        }
         Format::SafariHls => {
             // The smallest video rendition with AAC-LC. Lower ones use HE-AAC. `worst` would
             // also take the least wanted language, a dub: the original track (10) or the
@@ -508,6 +518,8 @@ mod tests {
         assert_eq!(selector(Format::File), "140/bestaudio[ext=m4a]");
         // Dubbed songs' 251-0, 251-1… are only `bestaudio`, which puts the original first.
         assert_eq!(selector(Format::Opus), "251/bestaudio[acodec=opus]/140/bestaudio[ext=m4a]");
+        assert_eq!(selector(Format::VideoMp4(720)), "best[ext=mp4][vcodec!=none][acodec!=none][height<=720]");
+        assert_eq!(selector(Format::VideoMp4(0)), "best[ext=mp4][vcodec!=none][acodec!=none]");
         assert!(selector(Format::SafariHls).starts_with("worst[protocol^=m3u8][acodec=mp4a.40.2][language_preference>=10]/"));
     }
 

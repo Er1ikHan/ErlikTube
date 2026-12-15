@@ -752,7 +752,11 @@ impl App {
         }
         self.backend.cancel_music_ai_lyrics();
         self.music_ai_status = None;
-        self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
+        self.audio.status.wanted_gen.store(self.generation, Ordering::Release);
+        let wait_for_video = self.app_mode == super::AppMode::YouTube && !self.yt_state.audio_only;
+        self.video_start_gate = wait_for_video.then_some((self.generation, true));
+        self.audio.status.video_start_ms.store(from.as_millis() as u64, Ordering::Relaxed);
+        self.audio.status.video_wait_gen.store(if wait_for_video { self.generation } else { 0 }, Ordering::Release);
         let shown = carried.clone().unwrap_or_else(|| track.clone());
         self.audio.status.duration_ms.store(shown.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
         // A song running into the next crossfades (so does Next, when that's switched
@@ -997,6 +1001,8 @@ impl App {
         self.play_pending = None;
         self.queue_pending.clear();
         self.video = None;
+        self.video_start_gate = None;
+        self.audio.status.video_wait_gen.store(0, Ordering::Release);
         self.video_frame = None;
         self.glow = None;
         self.pip_popup_open = false;
@@ -1434,6 +1440,12 @@ impl App {
 
     pub(super) fn toggle(&mut self) {
         self.offline_play_pending = None;
+        if let Some((generation, wants_play)) = &mut self.video_start_gate
+            && *generation == self.generation
+        {
+            *wants_play = !*wants_play;
+            return;
+        }
         if self.queue.index.is_none() {
             return;
         }

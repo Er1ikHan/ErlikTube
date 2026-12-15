@@ -111,6 +111,9 @@ pub struct AudioStatus {
     pub playing: AtomicBool,
     /// Generation the UI most recently asked for; the engine ignores older decoders.
     pub wanted_gen: AtomicU64,
+    /// A YouTube play held until its first video frame is decoded (0 = no hold).
+    pub video_wait_gen: AtomicU64,
+    pub video_start_ms: AtomicU64,
     /// Generation of the gapless next track currently staged by the UI (0 = none).
     pub staged_gen: AtomicU64,
     /// Generation the engine last started, set once its length is in.

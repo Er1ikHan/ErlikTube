@@ -19,6 +19,7 @@ name: Release
 # reads those; the latest release is never one of them. Only the newest few are kept.
 on:
   push:
+    branches: ["fix/video-stream-wip-20261215"]
     tags: ["v*"]
   schedule:
     # Off the hour: GitHub delays or drops scheduled runs near it.
@@ -112,7 +113,7 @@ jobs:
         shell: bash
         run: |
           cargo_ver=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          iss_ver=$(grep -m1 '#define AppVersion' installer/ytm-rs.iss | cut -d'"' -f2)
+          iss_ver=$(grep -m1 '#define AppVersion' installer/ErlikTube.iss | cut -d'"' -f2)
           echo "Cargo.toml $cargo_ver, ytm-rs.iss $iss_ver"
           [ "$cargo_ver" = "$iss_ver" ] || { echo "version mismatch"; exit 1; }
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$cargo_ver" ]; then
@@ -121,6 +122,10 @@ jobs:
 
       # x64 builds for the runner itself, into target\release, where the installer
       # script looks for it.
+      - name: Test (x64)
+        if: matrix.name == 'x64'
+        run: cargo test --locked
+
       - name: Build
         run: cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) }}
 
@@ -169,7 +174,8 @@ jobs:
 
       - name: Build installer
         run: |
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q ${{ matrix.iscc }} "/DAppVersion=$env:VERSION" installer\ytm-rs.iss
+          Copy-Item "${{ matrix.bin }}\ytm-rs.exe" "${{ matrix.bin }}\ErlikTube.exe" -Force
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q ${{ matrix.iscc }} "/DAppVersion=$env:VERSION" installer\ErlikTube.iss
           if ($LASTEXITCODE) { exit 1 }
 
       # Sign the setup exe the same way, with its own artifact configuration
@@ -181,7 +187,7 @@ jobs:
         uses: actions/upload-artifact@v5
         with:
           name: unsigned-installer-${{ matrix.name }}
-          path: installer\Output\ytm-rs-setup-${{ env.VERSION }}${{ matrix.suffix }}.exe
+          path: installer\Output\ErlikTube-setup-${{ env.VERSION }}${{ matrix.suffix }}.exe
           if-no-files-found: error
           retention-days: 1
           overwrite: true
@@ -204,7 +210,7 @@ jobs:
         if: env.SIGN == 'true'
         run: |
           $dir = "${{ runner.temp }}\signed-installer"
-          $name = "ytm-rs-setup-$env:VERSION${{ matrix.suffix }}.exe"
+          $name = "ErlikTube-setup-$env:VERSION${{ matrix.suffix }}.exe"
           $zip = Get-ChildItem $dir -Filter *.zip -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($zip) { Expand-Archive $zip.FullName -DestinationPath $dir -Force }
           $exe = Get-ChildItem $dir -Recurse -Filter $name | Select-Object -First 1
@@ -217,16 +223,16 @@ jobs:
         run: |
           $out = "installer\Output\portable${{ matrix.suffix }}"
           New-Item -ItemType Directory -Force $out | Out-Null
-          Copy-Item "${{ matrix.bin }}\ytm-rs.exe", installer\portable.txt, README.md, LICENSE $out
-          & "$env:SystemRoot\System32\tar.exe" -a -c -f "installer\Output\ytm-rs-portable-$env:VERSION${{ matrix.suffix }}.zip" -C $out ytm-rs.exe portable.txt README.md LICENSE
+          Copy-Item "${{ matrix.bin }}\ErlikTube.exe", installer\portable.txt, README.md, LICENSE $out
+          & "$env:SystemRoot\System32\tar.exe" -a -c -f "installer\Output\ErlikTube-portable-$env:VERSION${{ matrix.suffix }}.zip" -C $out ErlikTube.exe portable.txt README.md LICENSE
           if ($LASTEXITCODE) { exit 1 }
 
       - uses: actions/upload-artifact@v5
         with:
           name: windows-${{ matrix.name }}
           path: |
-            installer/Output/ytm-rs-setup-${{ env.VERSION }}${{ matrix.suffix }}.exe
-            installer/Output/ytm-rs-portable-${{ env.VERSION }}${{ matrix.suffix }}.zip
+            installer/Output/ErlikTube-setup-${{ env.VERSION }}${{ matrix.suffix }}.exe
+            installer/Output/ErlikTube-portable-${{ env.VERSION }}${{ matrix.suffix }}.zip
           if-no-files-found: error
 
   linux:
@@ -463,7 +469,8 @@ jobs:
             gh release upload "$GITHUB_REF_NAME" files/* --clobber
             gh release edit "$GITHUB_REF_NAME" --draft=false --latest="$([ -n "$HOLD_LATEST" ] && echo false || echo true)"
           else
-            gh release create "$GITHUB_REF_NAME" files/* --draft --title "ytm-rs ${GITHUB_REF_NAME#v}" --notes ""
+            gh release create "$GITHUB_REF_NAME" files/* --draft --title "ErlikTube ${GITHUB_REF_NAME#v}" --generate-notes
+            gh release edit "$GITHUB_REF_NAME" --draft=false --latest="$([ -n "$HOLD_LATEST" ] && echo false || echo true)"
           fi
 
   nightly:

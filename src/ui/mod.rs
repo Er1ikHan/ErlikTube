@@ -784,6 +784,8 @@ pub struct App {
     video_quality: u32,
     /// The video on show or on its way, by id.
     video: Option<(String, Option<crate::video::Player>)>,
+    /// Generation waiting for its first picture and whether the listener wants playback.
+    video_start_gate: Option<(u64, bool)>,
     video_frame: Option<egui::TextureHandle>,
     /// Full screen fills the screen with the video, past the black bars that came with it.
     video_fill: bool,
@@ -1427,6 +1429,7 @@ impl App {
             show_video: dev_var("YTM_VIDEO").is_some() || get("show_video").is_some_and(|v| v == "1"),
             video_quality: get("video_quality").and_then(|v| v.parse().ok()).filter(|h| VIDEO_QUALITIES.contains(h)).unwrap_or(720),
             video: None,
+            video_start_gate: None,
             video_frame: None,
             video_fill: get("video_fill").is_some_and(|v| v == "1"),
             video_content: None,

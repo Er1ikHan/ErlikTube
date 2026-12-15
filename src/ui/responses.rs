@@ -99,6 +99,12 @@ impl App {
             match ev {
                 MediaControlEvent::Play | MediaControlEvent::Pause if self.jam.guest() => self.toggle(),
                 MediaControlEvent::Play if self.resume_at.is_some() => self.toggle(),
+                MediaControlEvent::Play if self.video_start_gate.is_some() => {
+                    if let Some((_, wants_play)) = &mut self.video_start_gate { *wants_play = true; }
+                }
+                MediaControlEvent::Pause | MediaControlEvent::Stop if self.video_start_gate.is_some() => {
+                    if let Some((_, wants_play)) = &mut self.video_start_gate { *wants_play = false; }
+                }
                 MediaControlEvent::Play => self.audio.send(AudioCmd::Resume),
                 MediaControlEvent::Pause | MediaControlEvent::Stop => self.audio.send(AudioCmd::Pause),
                 MediaControlEvent::Toggle => self.toggle(),
@@ -146,6 +152,21 @@ impl App {
         }
         for cmd in self.remote.drain() {
             self.on_remote(cmd);
+        }
+        if let Some((generation, wants_play)) = self.video_start_gate {
+            if generation != self.generation {
+                self.video_start_gate = None;
+            } else {
+                let ready = self.yt_state.audio_only || self.video.as_ref().is_some_and(|(id, player)| {
+                    self.current_id() == Some(id.as_str()) && player.as_ref().is_some_and(|p| p.first_frame_ready())
+                });
+                if wants_play && ready {
+                    self.video_start_gate = None;
+                    self.audio.status.video_wait_gen.store(0, std::sync::atomic::Ordering::Release);
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
+            }
         }
         // Playing here (not at a jam host's position): where it's left is noted.
         if self.left_from.is_none() && !self.jam.guest() && self.audio.status.started(self.generation) {
