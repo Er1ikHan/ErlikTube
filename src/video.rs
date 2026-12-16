@@ -1698,7 +1698,8 @@ mod tests {
         let server = std::thread::spawn(move || {
             for _ in 0..8 {
                 let (mut socket, _) = listener.accept().unwrap();
-                socket.read(&mut [0; 4096]).unwrap();
+                let received = socket.read(&mut [0; 4096]).unwrap();
+                assert!(received > 0, "request was empty");
                 socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc").unwrap();
                 observed.send(()).unwrap();
             }

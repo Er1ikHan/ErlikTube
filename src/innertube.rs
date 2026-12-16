@@ -195,9 +195,8 @@ pub async fn hls_audio_preferred(http: &reqwest::Client, video_id: &str, visitor
 
 async fn hls_audio_for_language(http: &reqwest::Client, video_id: &str, visitor_data: &str, language: Option<&str>) -> anyhow::Result<Option<HlsStream>> {
     let resp = player(http, video_id, visitor_data).await?;
-    if let Some(language) = language {
-        if !has_alternate_audio_language(&resp, language, &[140]) { return Ok(None); }
-    }
+    if let Some(language) = language
+        && !has_alternate_audio_language(&resp, language, &[140]) { return Ok(None); }
     let master_url = resp["streamingData"]["hlsManifestUrl"].as_str().ok_or_else(|| anyhow::anyhow!("no HLS manifest in visionOS player response"))?;
     let get = |url: String| async move {
         let r = http.get(url).header("User-Agent", UA).timeout(std::time::Duration::from_secs(8)).send().await?.error_for_status()?;
