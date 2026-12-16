@@ -2705,7 +2705,7 @@ impl Backend {
             return Ok(());
         }
         log::debug!("prefetch {video_id}");
-        let shared = self.start_stream(&video_id, found?, true);
+        let shared = self.start_stream(&video_id, found?, true, None);
         if let Some((_, old)) = prefetched.replace((video_id, shared)) {
             old.cancel();
         }
@@ -2881,6 +2881,7 @@ impl Backend {
 
     async fn start_playback(&self, listed: &str, song_of: Option<&Track>, carried: Option<Track>, generation: u64, at: std::time::Duration, report: bool, youtube: bool) -> anyhow::Result<()> {
         self.last_play_youtube.store(youtube, Ordering::Relaxed);
+        let video_language = youtube.then_some(self.api.locale().hl);
         let t0 = std::time::Instant::now();
         // A music video plays as its song when one is found in time (or goes on as the
         // one it was). From here on, everything (prefetch, replay, history) goes by what
@@ -2897,7 +2898,7 @@ impl Backend {
                     Err(_) => {
                         // Just its start, until it turns out to be the one that plays.
                         let (this, id) = (self.clone(), listed.to_owned());
-                        early.0 = Some(tokio::spawn(async move { this.open_stream(&id, true).await }));
+                        early.0 = Some(tokio::spawn(async move { this.open_play_stream(&id, true, video_language).await }));
                         lookup.await
                     }
                 }
@@ -2938,6 +2939,12 @@ impl Backend {
             }
             (r, st) => r.or(st),
         };
+        // A buffer prepared for music may contain the original track rather than
+        // this video's requested dub. Resolve it anew in video mode.
+        let ready = if youtube {
+            if let Some(s) = ready { self.cancel_if_not_current(&s); }
+            None
+        } else { ready };
         let shared = match ready {
             Some(s) => {
                 log::debug!("play {video_id} (gen {generation}): using buffered stream");
@@ -2953,7 +2960,7 @@ impl Backend {
                         log::debug!("play {video_id} (gen {generation}): stream opened during the song lookup");
                         open.await.map_err(anyhow::Error::from).flatten()
                     }
-                    None => self.open_stream(&video_id, false).await,
+                    None => self.open_play_stream(&video_id, false, video_language).await,
                 };
                 match opened {
                     Ok(s) => s,
@@ -2971,7 +2978,7 @@ impl Backend {
                         };
                         match opened {
                             Some(s) => s,
-                            None => self.open_stream(listed, false).await?,
+                            None => self.open_play_stream(listed, false, video_language).await?,
                         }
                     }
                     Err(e) => return Err(e),
@@ -3368,7 +3375,54 @@ impl Backend {
 
     async fn open_stream(&self, video_id: &str, prefetch: bool) -> anyhow::Result<Arc<Shared>> {
         let found = self.find_stream(video_id).await?;
-        Ok(self.start_stream(video_id, found, prefetch))
+        Ok(self.start_stream(video_id, found, prefetch, None))
+    }
+
+    /// For video playback, choose the requested language before the original audio.
+    /// If these sources cannot resolve the video, retain the normal signed-in/offline path.
+    async fn open_play_stream(&self, video_id: &str, prefetch: bool, language: Option<&'static str>) -> anyhow::Result<Arc<Shared>> {
+        let Some(language) = language else { return self.open_stream(video_id, prefetch).await };
+        let localized = async {
+            let first = if self.visionos_hls.load(Ordering::Relaxed) { Source::VisionOsHls } else { Source::VisionOs };
+            for source in [first, Source::IosProducer] {
+                if self.refused(video_id, source) { continue; }
+                match self.resolve_video_source(source, video_id, Want::Play, language).await {
+                    Ok(Some(s)) => return Some((source, s)),
+                    Ok(None) => return None,
+                    Err(e) => log::debug!("localized video audio unavailable from {source:?}: {e}"),
+                }
+            }
+            None
+        };
+        // Resolve the normal route in parallel: language detection must not add a
+        // full network timeout to every ordinary video's startup.
+        let original = self.find_stream(video_id);
+        tokio::pin!(localized, original);
+        let chosen = tokio::select! {
+            result = &mut localized => {
+                if let Some((source, stream)) = result {
+                    return Ok(self.start_stream(video_id, Found::Url(source, stream), prefetch, Some(language)));
+                }
+                original.await?
+            }
+            result = &mut original => {
+                match result {
+                    Ok(found) => {
+                        if let Ok(Some((source, stream))) = tokio::time::timeout(std::time::Duration::from_millis(1200), &mut localized).await {
+                            return Ok(self.start_stream(video_id, Found::Url(source, stream), prefetch, Some(language)));
+                        }
+                        found
+                    }
+                    Err(error) => {
+                        if let Some((source, stream)) = localized.await {
+                            return Ok(self.start_stream(video_id, Found::Url(source, stream), prefetch, Some(language)));
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+        };
+        Ok(self.start_stream(video_id, chosen, prefetch, None))
     }
 
     /// The saved download, or a stream URL to download from.
@@ -3381,7 +3435,7 @@ impl Backend {
         Ok(Found::Url(source, s))
     }
 
-    fn start_stream(&self, video_id: &str, found: Found, prefetch: bool) -> Arc<Shared> {
+    fn start_stream(&self, video_id: &str, found: Found, prefetch: bool, language: Option<&'static str>) -> Arc<Shared> {
         let (source, s) = match found {
             Found::Saved(shared) => return shared,
             Found::Url(source, s) => (source, s),
@@ -3395,7 +3449,7 @@ impl Backend {
             shared.mark_after_bot_check();
         }
         self.note_refusal(&shared, source, video_id);
-        let refresh = Some(self.refresher(source, video_id, &s));
+        let refresh = Some(self.refresher(source, video_id, &s, language));
         let (this, buffer) = (self.clone(), shared.clone());
         self.rt.spawn(async move {
             stream::download(this.http(), s.media, s.user_agent, buffer.clone(), refresh).await;
@@ -3433,7 +3487,7 @@ impl Backend {
     }
 
     /// Resolves a fresh URL from the same source and format, for a download that got a 403.
-    fn refresher(&self, source: Source, video_id: &str, stream: &ResolvedStream) -> stream::Refresh {
+    fn refresher(&self, source: Source, video_id: &str, stream: &ResolvedStream, language: Option<&'static str>) -> stream::Refresh {
         let (this, id) = (self.clone(), video_id.to_owned());
         let (opus, size) = (stream.opus, stream.size);
         let starts = stream.starts.as_deref().map(Arc::<[f64]>::from);
@@ -3441,7 +3495,10 @@ impl Backend {
             let (this, id, starts) = (this.clone(), id.clone(), starts.clone());
             Box::pin(async move {
                 let want = if opus { Want::Opus } else { Want::Aac };
-                let s = this.resolve_from(source, &id, want).await?;
+                let s = match language {
+                    Some(language) => this.resolve_video_source(source, &id, want, language).await?.ok_or_else(|| anyhow::anyhow!("localized audio is no longer available"))?,
+                    None => this.resolve_from(source, &id, want).await?,
+                };
                 // The buffer is laid out for the format it started with.
                 anyhow::ensure!(s.opus == opus, "the stream changed format");
                 // A podcast host may put other ads in, which makes another file.
@@ -3484,7 +3541,7 @@ impl Backend {
             anyhow::ensure!(!matches!(s.media, stream::Media::Feed(_)), "episodes of podcasts added by RSS can't be downloaded");
             let shared = s.buffer(false);
             self.note_refusal(&shared, source, &t.id);
-            let refresh = Some(self.refresher(source, &t.id, &s));
+            let refresh = Some(self.refresher(source, &t.id, &s, None));
             stream::download_behind(self.http(), s.media, s.user_agent, shared.clone(), refresh, ahead.clone()).await;
             if let Some(done) = download_ended(&t.id, shared, tries)? {
                 break done;
@@ -3930,6 +3987,26 @@ impl Backend {
                 log::info!("{video_id}: web player: {e:#}");
                 Ok(None)
             }
+        }
+    }
+
+    /// Resolve the language-specific video rendition, including on URL refresh.
+    async fn resolve_video_source(&self, source: Source, video_id: &str, want: Want, language: &str) -> anyhow::Result<Option<ResolvedStream>> {
+        let vd = self.api.visitor_data(false).await?;
+        let http = self.http();
+        let plain = |s: innertube::Stream, ua: &str| ResolvedStream {
+            media: stream::Media::File(s.url), starts: None, size: s.size, duration_ms: s.duration_ms,
+            user_agent: ua.to_owned(), loudness_db: s.loudness_db, opus: s.opus,
+        };
+        match source {
+            Source::VisionOs => Ok(innertube::audio_stream_preferred(&http, video_id, &vd, want, language).await?.map(|s| plain(s, innertube::UA))),
+            Source::IosProducer => Ok(innertube::ios_producer_audio_stream_preferred(&http, video_id, &vd, language).await?.map(|s| plain(s, innertube::IOS_PRODUCER_UA))),
+            Source::VisionOsHls => {
+                let Some(s) = innertube::hls_audio_preferred(&http, video_id, &vd, language).await? else { return Ok(None); };
+                let (starts, urls) = s.segments.into_iter().unzip();
+                Ok(Some(ResolvedStream { media: stream::Media::Segments(urls), starts: Some(starts), size: 0, duration_ms: s.duration_ms, user_agent: innertube::UA.to_owned(), loudness_db: s.loudness_db, opus: false }))
+            }
+            _ => self.resolve_from(source, video_id, want).await.map(Some),
         }
     }
 

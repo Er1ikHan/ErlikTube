@@ -55,6 +55,28 @@ pub fn audio_format(formats: &[Value], itag: u64) -> Option<&Value> {
     same().find(|f| f["xtags"].as_str().is_some_and(is_original)).or_else(|| same().find(|f| f["audioTrack"]["audioIsDefault"] == true)).or_else(|| same().next())
 }
 
+/// Find a requested audio language without mistaking a different language for it.
+/// IDs are YouTube language tags followed by a numeric rendition suffix, e.g. tr.4.
+fn audio_format_in_language<'a>(formats: &'a [Value], itag: u64, language: &str) -> Option<&'a Value> {
+    let language = language.split('.').next().unwrap_or(language);
+    let primary = language.split(['-', '_']).next().unwrap_or(language);
+    let track_language = |f: &'a Value| f["audioTrack"]["id"].as_str().and_then(|id| id.split('.').next());
+    let same = || formats.iter().filter(|f| f["itag"] == itag);
+    same().find(|f| track_language(f).is_some_and(|v| v.eq_ignore_ascii_case(language)))
+        .or_else(|| same().find(|f| track_language(f).and_then(|v| v.split(['-', '_']).next()).is_some_and(|v| v.eq_ignore_ascii_case(primary))))
+}
+
+/// A localized override is only needed when a distinct rendition exists. Otherwise
+/// keep the ordinary playback path (including offline files and Premium quality).
+fn has_alternate_audio_language(resp: &Value, language: &str, itags: &[u64]) -> bool {
+    let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
+    itags.iter().any(|&itag| {
+        let preferred = audio_format_in_language(formats, itag, language);
+        let original = audio_format(formats, itag);
+        matches!((preferred, original), (Some(a), Some(b)) if !std::ptr::eq(a, b))
+    })
+}
+
 /// `xtags` (URL-safe base64 of a protobuf of key/value pairs) holds `acont=original` for a
 /// video's original audio track, where a dub has `acont=dubbed` or `acont=dubbed-auto`.
 fn is_original(xtags: &str) -> bool {
@@ -108,30 +130,48 @@ pub async fn audio_stream(http: &reqwest::Client, video_id: &str, visitor_data: 
     pick_audio(&resp, video_id, want, "visionOS")
 }
 
+pub async fn audio_stream_preferred(http: &reqwest::Client, video_id: &str, visitor_data: &str, want: Want, language: &str) -> anyhow::Result<Option<Stream>> {
+    let resp = player_with(http, video_id, visitor_data, &VISIONOS).await?;
+    if !has_alternate_audio_language(&resp, language, &[251, 140, 139]) { return Ok(None); }
+    pick_audio_lang(&resp, video_id, want, "visionOS", Some(language)).map(Some)
+}
+
 /// [`audio_stream`] as iOS Producer, for a Made for Kids song (see [`IOS_PRODUCER`]).
 pub async fn ios_producer_audio_stream(http: &reqwest::Client, video_id: &str, visitor_data: &str) -> anyhow::Result<Stream> {
     let resp = player_with(http, video_id, visitor_data, &IOS_PRODUCER).await?;
     pick_audio(&resp, video_id, Want::Aac, "iOS Producer")
 }
 
+pub async fn ios_producer_audio_stream_preferred(http: &reqwest::Client, video_id: &str, visitor_data: &str, language: &str) -> anyhow::Result<Option<Stream>> {
+    let resp = player_with(http, video_id, visitor_data, &IOS_PRODUCER).await?;
+    if !has_alternate_audio_language(&resp, language, &[140, 139]) { return Ok(None); }
+    pick_audio_lang(&resp, video_id, Want::Aac, "iOS Producer", Some(language)).map(Some)
+}
+
 fn pick_audio(resp: &Value, video_id: &str, want: Want, client_label: &str) -> anyhow::Result<Stream> {
-    // Opus in WebM (251) when it's wanted; AAC-LC in MP4 (140), HE-AAC (139) as fallbacks.
+    pick_audio_lang(resp, video_id, want, client_label, None)
+}
+
+fn pick_audio_lang(resp: &Value, video_id: &str, want: Want, client_label: &str, language: Option<&str>) -> anyhow::Result<Stream> {
     let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
     let itags: &[u64] = if want == Want::Aac { &[140, 139] } else { &[251, 140, 139] };
-    itags
-        .iter()
-        .find_map(|itag| {
-            let f = audio_format(formats, *itag)?;
-            log::info!("{client_label}: {video_id} itag {itag} ({} kbps)", f["averageBitrate"].as_u64().or(f["bitrate"].as_u64()).unwrap_or(0) / 1000);
-            Some(Stream {
-                url: f["url"].as_str()?.to_owned(),
-                size: f["contentLength"].as_str()?.parse().ok()?,
-                duration_ms: f["approxDurationMs"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0),
-                loudness_db: loudness(resp, f),
-                opus: *itag == 251,
-            })
+    let make_stream = |itag: u64, f: &Value| -> Option<Stream> {
+        Some(Stream {
+            url: f["url"].as_str()?.to_owned(),
+            size: f["contentLength"].as_str()?.parse().ok()?,
+            duration_ms: f["approxDurationMs"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0),
+            loudness_db: loudness(resp, f),
+            opus: itag == 251,
         })
-        .ok_or_else(|| anyhow::anyhow!("no audio stream in {client_label} player response"))
+    };
+    // Try the desired language across every supported format first: a Turkish AAC
+    // dub should win over an English Opus track, not the other way around.
+    let preferred = language.and_then(|language| itags.iter().find_map(|&itag| {
+        let f = audio_format_in_language(formats, itag, language)?;
+        make_stream(itag, f)
+    }));
+    let selected = if language.is_some() { preferred } else { itags.iter().find_map(|&itag| make_stream(itag, audio_format(formats, itag)?)) };
+    selected.ok_or_else(|| anyhow::anyhow!("no audio stream in {client_label} player response for {video_id}"))
 }
 
 /// The AAC stream as HLS segments: what plays where YouTube cuts the visionOS player's
@@ -146,33 +186,51 @@ pub struct HlsStream {
 /// HLS audio: itag 234, the AAC-LC of itag 140. (233, HE-AAC, needs SBR, which
 /// Symphonia's decoder doesn't do.)
 pub async fn hls_audio(http: &reqwest::Client, video_id: &str, visitor_data: &str) -> anyhow::Result<HlsStream> {
+    hls_audio_for_language(http, video_id, visitor_data, None).await?.ok_or_else(|| anyhow::anyhow!("no HLS audio"))
+}
+
+pub async fn hls_audio_preferred(http: &reqwest::Client, video_id: &str, visitor_data: &str, language: &str) -> anyhow::Result<Option<HlsStream>> {
+    hls_audio_for_language(http, video_id, visitor_data, Some(language)).await
+}
+
+async fn hls_audio_for_language(http: &reqwest::Client, video_id: &str, visitor_data: &str, language: Option<&str>) -> anyhow::Result<Option<HlsStream>> {
     let resp = player(http, video_id, visitor_data).await?;
+    if let Some(language) = language {
+        if !has_alternate_audio_language(&resp, language, &[140]) { return Ok(None); }
+    }
     let master_url = resp["streamingData"]["hlsManifestUrl"].as_str().ok_or_else(|| anyhow::anyhow!("no HLS manifest in visionOS player response"))?;
     let get = |url: String| async move {
         let r = http.get(url).header("User-Agent", UA).timeout(std::time::Duration::from_secs(8)).send().await?.error_for_status()?;
         anyhow::Ok(r.text().await?)
     };
     let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let aac = audio_format(formats, 140);
+    let preferred = language.and_then(|lang| audio_format_in_language(formats, 140, lang));
+    let aac = preferred.or_else(|| audio_format(formats, 140));
     let track = aac.and_then(|f| f["audioTrack"]["id"].as_str());
     let master = get(master_url.to_owned()).await?;
-    let media_url = hls_audio_playlist(&master, "234", track).ok_or_else(|| anyhow::anyhow!("no AAC audio (234) in the HLS manifest"))?;
+    let media_url = if preferred.is_some() { hls_audio_playlist_for_track(&master, "234", track, true) } else { hls_audio_playlist(&master, "234", track) }
+        .ok_or_else(|| anyhow::anyhow!("no matching AAC audio (234) in the HLS manifest"))?;
     let (segments, listed) = hls_segments(&get(media_url).await?);
     anyhow::ensure!(!segments.is_empty(), "empty HLS audio playlist");
     let duration_ms = aac.and_then(|f| f["approxDurationMs"].as_str()?.parse().ok()).unwrap_or((listed * 1000.0) as u64);
     log::info!("visionOS: {video_id} HLS itag 234 ({} segments)", segments.len());
-    Ok(HlsStream { segments, duration_ms, loudness_db: loudness(&resp, aac.unwrap_or(&Value::Null)) })
+    Ok(Some(HlsStream { segments, duration_ms, loudness_db: loudness(&resp, aac.unwrap_or(&Value::Null)) }))
 }
 
 /// The URI of an HLS master playlist's audio rendition in `group`: the one of `track`
 /// (an `audioTrack` id, see [`audio_format`]) when the video has dubs, which the group
 /// lists too, and none of them marked default.
 fn hls_audio_playlist(master: &str, group: &str, track: Option<&str>) -> Option<String> {
+    hls_audio_playlist_for_track(master, group, track, false)
+}
+
+fn hls_audio_playlist_for_track(master: &str, group: &str, track: Option<&str>, require_track: bool) -> Option<String> {
     let group = format!("GROUP-ID=\"{group}\"");
     // A rendition without a URI plays from the video variants: of no use here.
     let renditions = || master.lines().filter(|l| l.starts_with("#EXT-X-MEDIA:") && l.contains("TYPE=AUDIO") && l.contains(&group) && l.contains("URI=\""));
     let wanted = track.map(|t| format!("YT-EXT-AUDIO-CONTENT-ID=\"{t}\""));
-    let l = wanted.and_then(|w| renditions().find(|l| l.contains(&w))).or_else(|| renditions().next())?;
+    let matched = wanted.and_then(|w| renditions().find(|l| l.contains(&w)));
+    let l = if require_track { matched? } else { matched.or_else(|| renditions().next())? };
     let uri = &l[l.find("URI=\"")? + 5..];
     Some(uri[..uri.find('"')?].to_owned())
 }
@@ -469,6 +527,7 @@ mod tests {
             #EXT-X-MEDIA:URI=\"https://m/234/ar\",TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"ar\",NAME=\"Arabic - dubbed\",YT-EXT-AUDIO-CONTENT-ID=\"ar.3\",DEFAULT=NO\n\
             #EXT-X-MEDIA:URI=\"https://m/234/en\",TYPE=AUDIO,GROUP-ID=\"234\",LANGUAGE=\"en-US\",NAME=\"American English - original\",YT-EXT-AUDIO-CONTENT-ID=\"en-US.4\",DEFAULT=NO\n";
         assert_eq!(hls_audio_playlist(master, "234", Some("en-US.4")).as_deref(), Some("https://m/234/en"));
+        assert_eq!(hls_audio_playlist_for_track(master, "234", Some("tr.1"), true), None);
         assert_eq!(hls_audio_playlist(master, "234", None).as_deref(), Some("https://m/234/ar"));
         // One without a URI, first: skipped.
         let uriless = format!("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"Muxed\"\n{master}");
@@ -498,6 +557,21 @@ mod tests {
         let song = [json!({"itag": 140, "url": "https://a/140"})];
         assert_eq!(audio_format(&song, 140).unwrap()["url"], "https://a/140");
         assert_eq!(audio_format(&song, 251), None);
+    }
+
+    #[test]
+    fn preferred_video_audio_chooses_language_before_format_and_falls_back() {
+        let fmt = |itag, id: &str| json!({"itag":itag, "url":format!("https://a/{id}"), "contentLength":"100", "audioTrack":{"id":id, "audioIsDefault":id.starts_with("en")}});
+        let resp = json!({"streamingData":{"adaptiveFormats":[fmt(251,"en-US.4"),fmt(140,"tr-TR.3"),fmt(140,"en-US.4")]}});
+        assert!(has_alternate_audio_language(&resp, "tr", &[251, 140]));
+        assert!(!has_alternate_audio_language(&resp, "de", &[251, 140]));
+        assert!(!has_alternate_audio_language(&resp, "en", &[251, 140]));
+        let tr = pick_audio_lang(&resp, "test", Want::Play, "test", Some("tr")).unwrap();
+        assert_eq!(tr.url, "https://a/tr-TR.3");
+        assert!(!tr.opus);
+        assert!(pick_audio_lang(&resp, "test", Want::Play, "test", Some("de")).is_err());
+        let original = pick_audio(&resp, "test", Want::Play, "test").unwrap();
+        assert!(original.opus);
     }
 
     #[test]

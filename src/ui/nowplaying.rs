@@ -1775,6 +1775,16 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
         super::pointer_hide::keep(&ctx);
     }
     if shown <= 0.02 {
+        // The YouTube player keeps a slim progress line when the controls fade out.
+        if app.app_mode == super::AppMode::YouTube {
+            let (pos, total) = song_times(app, track);
+            let fraction = if total > 0.0 { (pos / total).clamp(0.0, 1.0) } else { 0.0 };
+            let line = Rect::from_min_max(pos2(rect.left() + 20.0, rect.bottom() - 4.0), pos2(rect.right() - 20.0, rect.bottom() - 1.0));
+            ui.painter().rect_filled(line, 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 75));
+            if fraction > 0.0 {
+                ui.painter().rect_filled(Rect::from_min_max(line.min, pos2(line.left() + line.width() * fraction, line.bottom())), 2.0, Color32::from_rgb(255, 28, 48));
+            }
+        }
         return;
     }
     let painter = ui.painter();
@@ -1793,7 +1803,7 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
     let (pos, total) = song_times(app, track);
     let line_y = rect.bottom() - 66.0;
     let hit = Rect::from_min_max(pos2(rect.left() + 20.0, line_y - 8.0), pos2(rect.right() - 20.0, line_y + 8.0));
-    let accent = app.accent_color();
+    let accent = if app.app_mode == super::AppMode::YouTube { Color32::from_rgb(255, 28, 48) } else { app.accent_color() };
     seek_line(app, ui, hit, ui.scope_id().with("video-full-seek"), (pos, total), accent);
 
     // The buttons under it: playing and the volume on the left, the rest on the right.

@@ -271,6 +271,8 @@ async fn post(api: &Api, endpoint: &str, mut body: Value, use_auth: bool) -> any
     let http = crate::proxy::http();
     let mut req = http
         .post(&url)
+        .query(&[("hl", loc.hl), ("gl", loc.gl)])
+        .header(reqwest::header::ACCEPT_LANGUAGE, format!("{},en;q=0.5", loc.hl))
         .header("User-Agent", webmusic::UA)
         .header("Origin", ORIGIN)
         .header("Referer", format!("{ORIGIN}/"))

@@ -1059,7 +1059,7 @@ impl App {
             || !self.gapless
             || self.crossfade
             || self.jam.guest()
-            || (self.app_mode == super::AppMode::YouTube && !self.yt_state.audio_only)
+            || self.app_mode == super::AppMode::YouTube
             || !self.audio.status.started(after)
         {
             return;
@@ -1345,6 +1345,8 @@ impl App {
 
     /// Fetch whatever plays after the current track so skipping is instant.
     pub(super) fn prefetch_next(&self) {
+        // Video audio depends on the content-language preference, unlike music prefetches.
+        if self.app_mode == super::AppMode::YouTube { return; }
         if let Some(t) = self.queue.upcoming()
             && self.staged.as_ref().is_none_or(|s| s.track.id != t.id)
         {

@@ -1203,11 +1203,13 @@ impl App {
                             {
                                 data.subscribed = Some(self.subscriptions.shown(cid, sub, std::time::Instant::now()));
                             }
-                            if let Some(e) = self.queue.entries.iter_mut().find(|e| e.track.id == video_id && (e.track.title == video_id || e.track.artists.is_empty())) {
+                            if let Some(e) = self.queue.entries.iter_mut().find(|e| e.track.id == video_id) {
                                 let updated = v.into_track();
-                                e.track.title = updated.title;
-                                e.track.artists = updated.artists;
-                                e.track.thumbs = updated.thumbs;
+                                // The watch response is requested in the current content language;
+                                // keep the queue/full-screen title in sync even if it had an older title.
+                                if !updated.title.is_empty() && updated.title != video_id { e.track.title = updated.title; }
+                                if e.track.artists.is_empty() { e.track.artists = updated.artists; }
+                                if e.track.thumbs.is_empty() { e.track.thumbs = updated.thumbs; }
                             }
                         }
                         self.yt_state.watch = Some(data);

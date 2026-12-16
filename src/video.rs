@@ -1105,6 +1105,11 @@ impl VideoDecoder {
     }
 }
 
+// Bound memory by splitting response chunks: up to 8 MiB of compressed video can
+// be fetched ahead while the decoder works, without waiting for a full fragment.
+const PREFETCH_PART_BYTES: usize = 64 * 1024;
+const PREFETCH_PARTS: usize = 128;
+
 enum FragmentPart {
     Data(Vec<u8>),
     End,
@@ -1139,7 +1144,7 @@ fn spawn_fragment_prefetcher(
     stop: Arc<AtomicBool>,
     seek_req: Arc<Mutex<(u64, usize)>>,
 ) -> crossbeam_channel::Receiver<FragmentMessage> {
-    let (tx, rx) = crossbeam_channel::bounded(3);
+    let (tx, rx) = crossbeam_channel::bounded(PREFETCH_PARTS);
     std::thread::Builder::new()
         .name("video-dl".into())
         .spawn(move || {
@@ -1168,9 +1173,14 @@ fn spawn_fragment_prefetcher(
                         Ok(true) => {
                             let part = std::mem::take(&mut bytes);
                             dl.from += part.len() as u64;
-                            if !send_fragment_part(&tx, (cursor, epoch, Ok(FragmentPart::Data(part))), &stop, &seek_req, epoch) {
-                                break None;
+                            let mut accepted = true;
+                            for chunk in part.chunks(PREFETCH_PART_BYTES) {
+                                if !send_fragment_part(&tx, (cursor, epoch, Ok(FragmentPart::Data(chunk.to_vec()))), &stop, &seek_req, epoch) {
+                                    accepted = false;
+                                    break;
+                                }
                             }
+                            if !accepted { break None; }
                         }
                         Ok(false) => break Some(Ok(FragmentPart::End)),
                         Err(e) => break Some(Err(e)),
@@ -1675,6 +1685,32 @@ mod tests {
         let second = rx.recv_timeout(Duration::from_secs(3)).unwrap();
         match second { (0, 1, Ok(FragmentPart::Data(bytes))) => assert_eq!(bytes, b"def"), _ => panic!("expected remaining data"), }
         assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), (0, 1, Ok(FragmentPart::End))));
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn prefetch_continues_downloading_when_frames_are_not_yet_consumed() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (observed, arrivals) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for _ in 0..8 {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.read(&mut [0; 4096]).unwrap();
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc").unwrap();
+                observed.send(()).unwrap();
+            }
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let seek = Arc::new(Mutex::new((1, 0)));
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let fragments = (0..8).map(|i| Fragment { offset: i * 3, size: 3, start: i as f64 }).collect();
+        let _rx = spawn_fragment_prefetcher(fragments, format!("http://{addr}/video?x=1"), http, crate::innertube::UA, stop.clone(), seek);
+        for _ in 0..8 {
+            arrivals.recv_timeout(Duration::from_secs(5)).expect("prefetch stopped before it could buffer several fragments");
+        }
         stop.store(true, Ordering::Relaxed);
         server.join().unwrap();
     }
