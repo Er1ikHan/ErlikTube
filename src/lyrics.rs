@@ -330,14 +330,6 @@ impl LyricsSet {
         self.sources.iter().find(|l| l.provider == p)
     }
 
-    /// True if at least one time-synced source with non-empty sung lines exists.
-    pub fn has_synced(&self) -> bool {
-        self.sources.iter().any(|l| {
-            l.sync != Sync::None
-                && l.lines.iter().any(|ln| !ln.instrumental && !ln.text.trim().is_empty())
-        })
-    }
-
     /// Unison lyrics saved before they carried its credit get one crediting Unison alone,
     /// linked to `video_id`'s page there: who submitted them comes with the next fresh look.
     pub fn credit_unison(&mut self, video_id: &str) {
@@ -359,7 +351,6 @@ pub fn available(order: &[(Provider, bool)], set: &LyricsSet) -> Vec<Provider> {
         .iter()
         .filter(|(p, on)| *on && p.sync() != SyncKind::Unsynced && set.get(*p).is_some_and(usable))
         .map(|(p, _)| *p);
-    let ai = std::iter::once(Provider::AiWhisper).filter(|p| set.get(*p).is_some_and(usable));
     let plain = order
         .iter()
         .filter(|(p, on)| *on && p.sync() == SyncKind::Unsynced && set.get(*p).is_some_and(usable))
@@ -367,7 +358,7 @@ pub fn available(order: &[(Provider, bool)], set: &LyricsSet) -> Vec<Provider> {
     let extra = [Provider::LocalSynced, Provider::LocalPlain, Provider::MusixmatchSaved]
         .into_iter()
         .filter(|p| set.get(*p).is_some_and(usable));
-    synced.chain(ai).chain(plain).chain(extra).collect()
+    synced.chain(plain).chain(extra).collect()
 }
 
 /// The source a song's lyrics come from: its pick when that has lyrics, else the first

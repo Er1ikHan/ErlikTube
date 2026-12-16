@@ -68,13 +68,9 @@ impl App {
             .or_else(|| self.lyrics_custom.then(|| set.sources.first()).flatten())
     }
 
-    /// Lyrics have loaded, and no enabled source or active Whisper AI job has any.
+    /// Lyrics have loaded, and no enabled source has any.
     pub(super) fn no_lyrics(&self) -> bool {
-        let ai_active = self
-            .music_ai_status
-            .as_ref()
-            .is_some_and(|(id, _)| Some(id.as_str()) == self.playing_id());
-        self.lyrics.is_some() && self.lyric_choice().is_none() && !ai_active
+        self.lyrics.is_some() && self.lyric_choice().is_none()
     }
 
     /// Ask for romanization/translation of the shown source once, when they're switched on
@@ -496,9 +492,7 @@ impl App {
                 if self.buffering {
                     let at = self.audio.status.position();
                     self.generation += 1;
-                    self.backend.cancel_music_ai_lyrics();
-        self.music_ai_status = None;
-        self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
+                    self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
                     self.audio.send(AudioCmd::Stop);
                     self.seek_drag = None;
                     self.resume_counts = at.is_zero();
@@ -750,8 +744,6 @@ impl App {
         {
             *g = self.generation;
         }
-        self.backend.cancel_music_ai_lyrics();
-        self.music_ai_status = None;
         self.audio.status.wanted_gen.store(self.generation, Ordering::Release);
         let wait_for_video = self.app_mode == super::AppMode::YouTube && !self.yt_state.audio_only;
         self.video_start_gate = wait_for_video.then_some((self.generation, true));
@@ -975,8 +967,6 @@ impl App {
     pub(super) fn stop_audio_only(&mut self) {
         self.audio.send(crate::audio::AudioCmd::Stop);
         self.generation = self.alloc_generation();
-        self.backend.cancel_music_ai_lyrics();
-        self.music_ai_status = None;
         self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
         self.audio.status.playing.store(false, Ordering::Relaxed);
         self.audio.status.position_ms.store(0, Ordering::Relaxed);
@@ -1117,8 +1107,6 @@ impl App {
     /// Stop an already-started gapless track that has no queue slot to advance into.
     fn stop_untracked_gapless(&mut self) {
         self.generation = self.alloc_generation();
-        self.backend.cancel_music_ai_lyrics();
-        self.music_ai_status = None;
         self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
         self.audio.send(AudioCmd::Stop);
         if !self.jam.guest() {
@@ -1409,9 +1397,7 @@ impl App {
             self.left_from = None;
             self.clear_staged();
             self.generation = self.alloc_generation();
-            self.backend.cancel_music_ai_lyrics();
-        self.music_ai_status = None;
-        self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
+            self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
             self.audio.send(AudioCmd::Stop);
             self.buffering = false;
             self.seek_drag = None;

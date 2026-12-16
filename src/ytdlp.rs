@@ -66,6 +66,8 @@ pub enum Format {
     SafariHls,
     /// A progressive MP4 with video and audio, for the video download fallback.
     VideoMp4(u32),
+    /// AAC audio with the modern challenge solver, for caption generation.
+    CaptionAudio,
 }
 
 pub struct Stream {
@@ -271,7 +273,7 @@ fn extractor_args(format: Format, version: Option<&str>) -> String {
     // Versions are dates (`2026.11.23`, nightlies add a time), so they sort as text.
     let variant = if version.is_some_and(|v| v < "2026.11.23") { "tv" } else { "" };
     match format {
-        Format::File | Format::Opus | Format::VideoMp4(_) => format!("youtube:player_js_variant={variant}"),
+        Format::File | Format::Opus | Format::VideoMp4(_) | Format::CaptionAudio => format!("youtube:player_js_variant={variant}"),
         Format::SafariHls => format!("youtube:player_client=web_safari;player_js_variant={variant}"),
     }
 }
@@ -314,7 +316,7 @@ fn run(bin: &Path, version: Option<&str>, runtime: Option<&str>, data_dir: &Path
     let selector = selector(format);
     cmd.args(["--extractor-args", &extractor_args(format, version)]);
     // Recent yt-dlp needs its official EJS component to resolve some video URLs.
-    if matches!(format, Format::VideoMp4(_)) {
+    if matches!(format, Format::VideoMp4(_) | Format::CaptionAudio) {
         cmd.args(["--remote-components", "ejs:github"]);
     }
     // No colours, even if its own config asks for them: `warnings` reads its stderr.
@@ -415,7 +417,7 @@ fn selector(format: Format) -> String {
     // `bestaudio` puts its original track first.
     const AAC: &str = "140/bestaudio[ext=m4a]";
     match format {
-        Format::File => AAC.to_owned(),
+        Format::File | Format::CaptionAudio => AAC.to_owned(),
         Format::Opus => format!("251/bestaudio[acodec=opus]/{AAC}"),
         Format::VideoMp4(max_height) => {
             let cap = if max_height == 0 { String::new() } else { format!("[height<={max_height}]") };

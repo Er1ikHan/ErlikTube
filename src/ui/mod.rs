@@ -1010,8 +1010,6 @@ pub struct App {
     lyrics_extras_gen: u64,
     /// When the playing song's lyrics are asked for (`ask_lyrics`).
     lyrics_ask: lyrics_ask::LyricsAsk,
-    /// Live status banner when Whisper AI is transcribing synced lyrics for the active song.
-    music_ai_status: Option<(String, String)>,
     show_roman: bool,
     show_trans: bool,
     /// Lines move on quickly, the extension's way, whatever the theme's timing.
@@ -1615,7 +1613,6 @@ impl App {
             extras_asked: None,
             lyrics_extras_gen: 0,
             lyrics_ask: Default::default(),
-            music_ai_status: None,
             show_roman: get("show_roman").is_none_or(|v| v == "1"),
             show_trans: get("show_trans").is_none_or(|v| v == "1"),
             quick_lyric_scroll: get("quick_lyric_scroll").is_some_and(|v| v == "1"),
@@ -1844,8 +1841,6 @@ impl App {
         self.suggest_round += 1;
         match mode {
             AppMode::YouTube => {
-                self.backend.cancel_music_ai_lyrics();
-                self.music_ai_status = None;
                 if let Some(m) = &mut self.media {
                     m.set_enabled(false);
                 }

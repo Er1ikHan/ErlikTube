@@ -552,20 +552,8 @@ impl App {
                         available.iter().map(|p| p.key()).collect::<Vec<_>>().join(", "),
                         missing.join(", ")
                     );
-                    let has_synced = lyrics.has_synced();
                     self.lyrics = Some((video_id.clone(), lyrics));
                     self.lyrics_custom = custom;
-                    if self.app_mode == super::AppMode::Music
-                        && !custom
-                        && !has_synced
-                        && self.backend.erlik_lyrics_alive()
-                        && let Some(track) = self.playing_track().filter(|t| t.id == video_id).cloned()
-                    {
-                        self.backend.request(crate::backend::Req::MusicAiLyrics {
-                            track,
-                            generation: self.generation,
-                        });
-                    }
                 }
             }
             Resp::ManualLyricsSearch { video_id, generation, results } => {
@@ -1295,37 +1283,6 @@ impl App {
                     }
                 } else {
                     self.yt_state.cc_ai_status = status;
-                }
-            }
-            Resp::MusicAiLyricsStatus { video_id, status, lyrics, done } => {
-                if self.playing_id() != Some(video_id.as_str()) {
-                    return;
-                }
-                if let Some(ai_lyr) = lyrics {
-                    match &mut self.lyrics {
-                        Some((id, set)) if *id == video_id => {
-                            if let Some(slot) = set.sources.iter_mut().find(|l| l.provider == crate::lyrics::Provider::AiWhisper) {
-                                *slot = ai_lyr;
-                            } else {
-                                set.sources.push(ai_lyr);
-                            }
-                            set.incomplete = false;
-                        }
-                        _ => {
-                            self.lyrics = Some((
-                                video_id.clone(),
-                                crate::lyrics::LyricsSet { sources: vec![ai_lyr], incomplete: false },
-                            ));
-                        }
-                    }
-                }
-                if done {
-                    self.music_ai_status = None;
-                    if let Some(msg) = status {
-                        self.toast(msg);
-                    }
-                } else if let Some(msg) = status {
-                    self.music_ai_status = Some((video_id, msg));
                 }
             }
             Resp::YtWatchLaterAdded { res } => {

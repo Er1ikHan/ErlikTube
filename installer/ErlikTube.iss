@@ -5,7 +5,7 @@
 
 #define AppName "ErlikTube"
 #ifndef AppVersion
-  #define AppVersion "0.7.5"
+  #define AppVersion "0.7.6"
 #endif
 #define AppExe "ErlikTube.exe"
 #ifdef Arm64

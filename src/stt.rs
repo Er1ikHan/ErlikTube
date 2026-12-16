@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use anyhow::Context;
 use rodio::Source;
 use rusty_opus::OpusDecoder;
 use serde_json::Value;
@@ -27,10 +28,8 @@ const WHISPER_FALLBACK_ZIP: &str = "https://github.com/ggml-org/whisper.cpp/rele
 const MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin";
 const MODEL_FILE: &str = "ggml-base.bin";
 const CHUNK_SECS: usize = 45;
-const MUSIC_CHUNK_SECS: usize = 30;
 const TARGET_RATE: u32 = 16_000;
 const RANGE_CHUNK_BYTES: u64 = 1_048_576; // 1 MiB ranged reads for googlevideo.com
-const INSTRUMENTAL_GAP_MS: u64 = 5_000;
 
 #[cfg(windows)]
 const CLI_EXE: &str = "whisper-cli.exe";
@@ -106,12 +105,14 @@ async fn download_bytes_cancellable(
         http.get(url).header("User-Agent", ua).send(),
     )
     .await
-    .map_err(|_| anyhow::anyhow!(crate::tr!("stt-connect-timeout")))??
-    .error_for_status()?;
+    .map_err(|_| anyhow::anyhow!(crate::tr!("stt-connect-timeout")))?
+    .map_err(reqwest::Error::without_url)?
+    .error_for_status().map_err(reqwest::Error::without_url)?;
     let mut buf = Vec::new();
     while let Some(chunk) = tokio::time::timeout(Duration::from_secs(30), resp.chunk())
         .await
-        .map_err(|_| anyhow::anyhow!(crate::tr!("stt-stream-timeout")))??
+        .map_err(|_| anyhow::anyhow!(crate::tr!("stt-stream-timeout")))?
+        .map_err(reqwest::Error::without_url)?
     {
         anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
         buf.extend_from_slice(&chunk);
@@ -128,11 +129,12 @@ async fn download_yt_stream_ranged(
     http: &reqwest::Client,
     url: &str,
     total_size: u64,
+    user_agent: &str,
     cancel: &AtomicBool,
     on_pct: &mut (dyn FnMut(u64) + Send),
 ) -> anyhow::Result<Vec<u8>> {
     if total_size == 0 {
-        return download_bytes_cancellable(http, url, innertube::UA, cancel).await;
+        return download_bytes_cancellable(http, url, user_agent, cancel).await;
     }
     let mut cur_url = url.to_owned();
     let mut out = Vec::with_capacity(total_size.min(64 * 1024 * 1024) as usize);
@@ -150,15 +152,17 @@ async fn download_yt_stream_ranged(
             let res: anyhow::Result<Vec<u8>> = async {
                 let mut resp = tokio::time::timeout(
                     Duration::from_secs(20),
-                    http.get(&ranged).header("User-Agent", innertube::UA).send(),
+                    http.get(&ranged).header("User-Agent", user_agent).send(),
                 )
                 .await
-                .map_err(|_| anyhow::anyhow!(crate::tr!("stt-audio-connect-timeout")))??
-                .error_for_status()?;
+                .map_err(|_| anyhow::anyhow!(crate::tr!("stt-audio-connect-timeout")))?
+                .map_err(reqwest::Error::without_url)?
+                .error_for_status().map_err(reqwest::Error::without_url)?;
                 let mut part = Vec::with_capacity((end - pos + 1) as usize);
                 while let Some(chunk) = tokio::time::timeout(Duration::from_secs(25), resp.chunk())
                     .await
-                    .map_err(|_| anyhow::anyhow!(crate::tr!("stt-audio-read-timeout")))??
+                    .map_err(|_| anyhow::anyhow!(crate::tr!("stt-audio-read-timeout")))?
+                    .map_err(reqwest::Error::without_url)?
                 {
                     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
                     part.extend_from_slice(&chunk);
@@ -169,6 +173,7 @@ async fn download_yt_stream_ranged(
 
             match res {
                 Ok(part) if !part.is_empty() => {
+                    anyhow::ensure!(part.len() as u64 <= end - pos + 1, "audio range returned too many bytes");
                     pos += part.len() as u64;
                     out.extend_from_slice(&part);
                     let pct = (pos * 100 / total_size.max(1)).min(99);
@@ -185,7 +190,10 @@ async fn download_yt_stream_ranged(
                     }
                 }
                 Err(e) => {
-                    let msg = format!("{e:#}");
+                    if e.downcast_ref::<reqwest::Error>().and_then(|e| e.status()).is_some_and(|s| matches!(s.as_u16(), 403 | 410)) {
+                        return Err(e);
+                    }
+                    let msg = if e.downcast_ref::<reqwest::Error>().is_some() { "network request failed".to_owned() } else { format!("{e:#}") };
                     if msg.contains("cancelled") {
                         return Err(e);
                     }
@@ -221,7 +229,7 @@ async fn ensure_whisper_ready(
         anyhow::ensure!(cfg!(all(windows, target_arch = "x86_64")), crate::tr!("stt-win64-only"));
         on_status(crate::tr!("stt-downloading-cli"));
         let zip_url = resolve_zip_url(http).await;
-        let zip_bytes = download_bytes_cancellable(http, &zip_url, "ytm-rs", cancel).await?;
+        let zip_bytes = download_bytes_cancellable(http, &zip_url, "ytm-rs", cancel).await.context(crate::tr!("stt-downloading-cli"))?;
         let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))?;
         for i in 0..archive.len() {
             let mut file = archive.by_index(i)?;
@@ -252,8 +260,9 @@ async fn ensure_whisper_ready(
             http.get(MODEL_URL).header("User-Agent", "ytm-rs").send(),
         )
         .await
-        .map_err(|_| anyhow::anyhow!(crate::tr!("stt-model-connect-timeout")))??
-        .error_for_status()?;
+        .map_err(|_| anyhow::anyhow!(crate::tr!("stt-model-connect-timeout")))?
+        .map_err(reqwest::Error::without_url).context(crate::tr!("stt-downloading-model"))?
+        .error_for_status().map_err(reqwest::Error::without_url).context(crate::tr!("stt-downloading-model"))?;
         let tmp = model.with_extension("part");
         let mut out = std::fs::File::create(&tmp)?;
         let mut total: u64 = 0;
@@ -450,17 +459,19 @@ async fn translate_cues_if_needed(
     cues
 }
 
-pub async fn generate_ai_captions<F>(
+pub async fn generate_ai_captions<F, Fut>(
     http: &reqwest::Client,
     data_dir: &Path,
     video_id: &str,
     visitor_data: &str,
     start_secs: u32,
     cancel: Arc<AtomicBool>,
+    fallback_audio: Fut,
     mut on_progress: F,
 ) -> anyhow::Result<Vec<YtCaptionCue>>
 where
     F: FnMut(Option<String>, Option<Vec<YtCaptionCue>>) + Send,
+    Fut: std::future::Future<Output = anyhow::Result<crate::ytdlp::Stream>> + Send,
 {
     if let Some(cached) = load_cached(data_dir, video_id) {
         on_progress(Some(crate::tr!("stt-captions-cached").to_owned()), Some(cached.clone()));
@@ -473,18 +484,49 @@ where
     .await?;
 
     on_progress(Some(crate::tr!("stt-downloading-audio").to_owned()), None);
-    let stream = match innertube::audio_stream(http, video_id, visitor_data, Want::Aac).await {
-        Ok(s) => s,
-        Err(_) => innertube::audio_stream(http, video_id, visitor_data, Want::Play).await?,
+    // A URL can resolve successfully and still be rejected (often HTTP 403) during
+    // ranged reads. Retry from yt-dlp instead of treating URL resolution as success.
+    let direct: anyhow::Result<(Vec<u8>, bool)> = async {
+        let stream = match innertube::audio_stream(http, video_id, visitor_data, Want::Aac).await {
+            Ok(s) => s,
+            Err(_) => innertube::audio_stream(http, video_id, visitor_data, Want::Play).await?,
+        };
+        let bytes = download_yt_stream_ranged(http, &stream.url, stream.size, innertube::UA, &cancel, &mut |pct| {
+            on_progress(Some(crate::tr!("stt-downloading-audio-pct", pct = pct)), None);
+        }).await?;
+        Ok((bytes, stream.opus))
+    }.await;
+    let (bytes, opus) = match direct {
+        Ok(audio) => audio,
+        Err(e) => {
+            anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+            log::warn!("caption audio: direct download failed; trying alternate sources");
+            let _ = e;
+            // iOS Producer is also used by the ordinary audio downloader when the
+            // visionOS URL is refused. It may work even without an account.
+            let ios: anyhow::Result<(Vec<u8>, bool)> = async {
+                let stream = innertube::ios_producer_audio_stream(http, video_id, visitor_data).await?;
+                let bytes = download_yt_stream_ranged(http, &stream.url, stream.size, innertube::IOS_PRODUCER_UA, &cancel, &mut |pct| {
+                    on_progress(Some(crate::tr!("stt-downloading-audio-pct", pct = pct)), None);
+                }).await?;
+                Ok((bytes, stream.opus))
+            }.await;
+            match ios {
+                Ok(audio) => audio,
+                Err(_) => {
+                    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+                    let stream = fallback_audio.await.context(crate::tr!("stt-downloading-audio"))?;
+                    let bytes = download_yt_stream_ranged(http, &stream.url, stream.size, &stream.user_agent, &cancel, &mut |pct| {
+                        on_progress(Some(crate::tr!("stt-downloading-audio-pct", pct = pct)), None);
+                    }).await.context(crate::tr!("stt-downloading-audio"))?;
+                    (bytes, stream.opus)
+                }
+            }
+        }
     };
-    let bytes = download_yt_stream_ranged(http, &stream.url, stream.size, &cancel, &mut |pct| {
-        on_progress(Some(crate::tr!("stt-downloading-audio-pct", pct = pct)), None);
-    })
-    .await?;
     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
 
     on_progress(Some(crate::tr!("stt-decoding-audio").to_owned()), None);
-    let opus = stream.opus;
     let pcm = tokio::task::spawn_blocking(move || decode_bytes_to_16k(bytes, opus)).await??;
     anyhow::ensure!(!pcm.is_empty(), crate::tr!("stt-audio-data-empty"));
     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
@@ -572,246 +614,6 @@ where
     Ok(all_cues)
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct CachedMusicLyrics {
-    lang: Option<String>,
-    cues: Vec<YtCaptionCue>,
-}
-
-fn music_cache_path(data_dir: &Path, video_id: &str) -> PathBuf {
-    let safe: String = video_id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
-        .collect();
-    data_dir.join("ai_music_lyrics").join(format!("{safe}.json"))
-}
-
-pub fn load_music_cached(data_dir: &Path, video_id: &str) -> Option<(Option<String>, Vec<YtCaptionCue>)> {
-    let bytes = std::fs::read(music_cache_path(data_dir, video_id)).ok()?;
-    let cached: CachedMusicLyrics = serde_json::from_slice(&bytes).ok()?;
-    Some((cached.lang, cached.cues))
-}
-
-pub fn save_music_cached(data_dir: &Path, video_id: &str, lang: Option<&str>, cues: &[YtCaptionCue]) {
-    let path = music_cache_path(data_dir, video_id);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let payload = CachedMusicLyrics { lang: lang.map(str::to_owned), cues: cues.to_vec() };
-    let _ = std::fs::write(path, serde_json::to_vec(&payload).unwrap_or_default());
-}
-
-#[derive(Clone, Debug)]
-pub struct MusicAiProgress {
-    pub status: String,
-    pub cues: Vec<YtCaptionCue>,
-    pub lang: Option<String>,
-    pub ready_until_ms: u64,
-    pub chunk_idx: usize,
-}
-
-/// Convert Whisper cues to synced `crate::lyrics::Lyrics` (original language, no translation),
-/// inserting instrumental gaps whenever two cues are separated by >5s.
-pub fn cues_to_lyrics(cues: &[YtCaptionCue], lang: Option<String>) -> crate::lyrics::Lyrics {
-    use crate::lyrics::{Line, Lyrics, Provider, Sync};
-
-    let mut lines: Vec<Line> = Vec::with_capacity(cues.len() + 4);
-    for (i, cue) in cues.iter().enumerate() {
-        let txt = cue.text.trim();
-        if txt.is_empty() {
-            continue;
-        }
-        let start = cue.start_ms.min(i32::MAX as u64) as i32;
-        let end_u = cue.end_ms.max(cue.start_ms + 500);
-        let dur = (end_u - cue.start_ms).min(i32::MAX as u64) as i32;
-        lines.push(Line {
-            start,
-            dur,
-            text: txt.to_owned(),
-            ..Default::default()
-        });
-        if let Some(next) = cues.get(i + 1)
-            && next.start_ms > end_u + INSTRUMENTAL_GAP_MS
-        {
-            lines.push(Line {
-                start: end_u.min(i32::MAX as u64) as i32,
-                dur: (next.start_ms - end_u).min(i32::MAX as u64) as i32,
-                instrumental: true,
-                ..Default::default()
-            });
-        }
-    }
-    Lyrics {
-        lines,
-        sync: Sync::Line,
-        provider: Provider::AiWhisper,
-        language: lang,
-        songwriters: Vec::new(),
-        unison: None,
-    }
-}
-
-/// Format Whisper cues as standard LRC lines for ErlikLyrics `/captions` bridge,
-/// clearing long instrumental gaps with blank timestamp lines.
-pub fn cues_to_lrc(cues: &[YtCaptionCue]) -> String {
-    let mut out = String::new();
-    let fmt_ts = |ms: u64| {
-        let mins = ms / 60_000;
-        let secs = (ms % 60_000) / 1000;
-        let cs = (ms % 1000) / 10;
-        format!("[{mins:02}:{secs:02}.{cs:02}]")
-    };
-    for (i, cue) in cues.iter().enumerate() {
-        let txt = cue.text.trim();
-        if txt.is_empty() {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(&fmt_ts(cue.start_ms));
-        out.push(' ');
-        out.push_str(txt);
-        let end_u = cue.end_ms.max(cue.start_ms + 500);
-        if let Some(next) = cues.get(i + 1)
-            && next.start_ms > end_u + INSTRUMENTAL_GAP_MS
-        {
-            out.push('\n');
-            out.push_str(&fmt_ts(end_u));
-        }
-    }
-    out
-}
-
-/// Transcribe an ErlikMusic song sequentially in 30s chunks using Whisper `-l auto`
-/// (original language preserved, no translation) so playback can advance strictly behind
-/// the transcribed frontier (`ready_until_ms`).
-pub async fn generate_music_ai_lyrics<F>(
-    http: &reqwest::Client,
-    data_dir: &Path,
-    video_id: &str,
-    visitor_data: &str,
-    cancel: Arc<AtomicBool>,
-    mut on_chunk: F,
-) -> anyhow::Result<(Option<String>, Vec<YtCaptionCue>)>
-where
-    F: FnMut(MusicAiProgress) + Send,
-{
-    if let Some((lang, cached)) = load_music_cached(data_dir, video_id)
-        && !cached.is_empty()
-    {
-        on_chunk(MusicAiProgress {
-            status: crate::tr!("yt-ai-lyrics-cached").to_owned(),
-            cues: cached.clone(),
-            lang: lang.clone(),
-            ready_until_ms: u64::MAX,
-            chunk_idx: 0,
-        });
-        return Ok((lang, cached));
-    }
-
-    let (cli, model) = ensure_whisper_ready(http, data_dir, &cancel, &mut |msg| {
-        log::info!("music whisper setup ({video_id}): {msg}");
-    })
-    .await?;
-
-    let stream = match innertube::audio_stream(http, video_id, visitor_data, Want::Aac).await {
-        Ok(s) => s,
-        Err(_) => innertube::audio_stream(http, video_id, visitor_data, Want::Play).await?,
-    };
-    let bytes = download_yt_stream_ranged(http, &stream.url, stream.size, &cancel, &mut |_| {}).await?;
-    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
-
-    let opus = stream.opus;
-    let pcm = tokio::task::spawn_blocking(move || decode_bytes_to_16k(bytes, opus)).await??;
-    anyhow::ensure!(!pcm.is_empty(), crate::tr!("stt-audio-data-empty"));
-    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
-
-    let total_ms = (pcm.len() as u64 * 1000) / TARGET_RATE as u64;
-    let chunk_len = MUSIC_CHUNK_SECS * TARGET_RATE as usize;
-    let total_chunks = pcm.len().div_ceil(chunk_len).max(1);
-
-    let tmp_dir = data_dir.join("whisper").join("tmp");
-    std::fs::create_dir_all(&tmp_dir)?;
-    let mut all_cues: Vec<YtCaptionCue> = Vec::new();
-    let mut detected_lang: Option<String> = None;
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 6));
-
-    for chunk_idx in 0..total_chunks {
-        if cancel.load(Ordering::Relaxed) {
-            anyhow::bail!("cancelled");
-        }
-        let s_idx = chunk_idx * chunk_len;
-        let e_idx = (s_idx + chunk_len).min(pcm.len());
-        let offset_ms = (chunk_idx as u64) * (MUSIC_CHUNK_SECS as u64) * 1000;
-        let wav_path = tmp_dir.join(format!("music_{video_id}_{chunk_idx}.wav"));
-        let out_prefix = tmp_dir.join(format!("music_{video_id}_{chunk_idx}"));
-        let out_json = tmp_dir.join(format!("music_{video_id}_{chunk_idx}.json"));
-
-        write_wav_16k(&wav_path, &pcm[s_idx..e_idx])?;
-
-        let cli_run = cli.clone();
-        let model_run = model.clone();
-        let wav_run = wav_path.clone();
-        let pref_run = out_prefix.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            let mut cmd = Command::new(&cli_run);
-            cmd.args([
-                "-m",
-                &model_run.to_string_lossy(),
-                "-l",
-                "auto",
-                "-t",
-                &threads.to_string(),
-                "-np",
-                "-oj",
-                "-of",
-                &pref_run.to_string_lossy(),
-                &wav_run.to_string_lossy(),
-            ]);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-            cmd.output()
-        })
-        .await??;
-
-        let json_str = std::fs::read_to_string(&out_json).unwrap_or_default();
-        let _ = std::fs::remove_file(&wav_path);
-        let _ = std::fs::remove_file(&out_json);
-        if !res.status.success() && json_str.is_empty() {
-            log::warn!("music whisper chunk {chunk_idx} exited with {}", res.status);
-        } else {
-            let (lang, chunk_cues) = parse_whisper_json(&json_str, offset_ms);
-            if detected_lang.is_none() && lang.as_deref().is_some_and(|l| !l.is_empty()) {
-                detected_lang = lang;
-            }
-            if !chunk_cues.is_empty() {
-                all_cues.extend(chunk_cues);
-                all_cues.sort_by_key(|c| c.start_ms);
-            }
-        }
-
-        let chunk_end_ms = (((chunk_idx + 1) as u64) * (MUSIC_CHUNK_SECS as u64) * 1000).min(total_ms);
-        let ready_until_ms = if chunk_idx + 1 >= total_chunks { u64::MAX } else { chunk_end_ms };
-        let pct = ((chunk_idx + 1) * 100 / total_chunks).min(100);
-        on_chunk(MusicAiProgress {
-            status: crate::tr!("stt-generating-lyrics-pct", done = chunk_idx + 1, total = total_chunks, pct = pct),
-            cues: all_cues.clone(),
-            lang: detected_lang.clone(),
-            ready_until_ms,
-            chunk_idx,
-        });
-    }
-
-    if !all_cues.is_empty() {
-        save_music_cached(data_dir, video_id, detected_lang.as_deref(), &all_cues);
-    }
-    Ok((detected_lang, all_cues))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -862,6 +664,34 @@ mod tests {
         assert_eq!(bytes.len(), 44 + 6);
     }
 
+    #[tokio::test]
+    async fn caption_audio_respects_resolver_user_agent_and_hides_signed_urls() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for denied in [true, false] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut buf = [0; 4096];
+                let n = socket.read(&mut buf).unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                assert!(request.contains("user-agent: caption-test-agent"));
+                assert!(request.contains("range=0-2"));
+                let response: &[u8] = if denied { b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" } else { b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc" };
+                socket.write_all(response).unwrap();
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/audio?secret=signed-value");
+        let cancel = AtomicBool::new(false);
+        let err = download_yt_stream_ranged(&client, &url, 3, "caption-test-agent", &cancel, &mut |_| {}).await.unwrap_err();
+        assert!(format!("{err:#}").contains("403"));
+        assert!(!format!("{err:#}").contains("signed-value"));
+        let bytes = download_yt_stream_ranged(&client, &url, 3, "caption-test-agent", &cancel, &mut |_| {}).await.unwrap();
+        assert_eq!(bytes, b"abc");
+        server.join().unwrap();
+    }
+
     #[test]
     fn appends_range_param_cleanly() {
         assert_eq!(
@@ -874,34 +704,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn formats_music_ai_cues_to_lrc_and_lyrics() {
-        let cues = vec![
-            YtCaptionCue { start_ms: 1500, end_ms: 3500, text: "First line".into() },
-            YtCaptionCue { start_ms: 12000, end_ms: 14500, text: "After gap".into() },
-        ];
-        let lrc = cues_to_lrc(&cues);
-        assert!(lrc.contains("[00:01.50] First line"));
-        assert!(lrc.contains("[00:03.50]\n[00:12.00] After gap"));
-
-        let lyr = cues_to_lyrics(&cues, Some("en".into()));
-        assert_eq!(lyr.provider, crate::lyrics::Provider::AiWhisper);
-        assert_eq!(lyr.sync, crate::lyrics::Sync::Line);
-        assert_eq!(lyr.language.as_deref(), Some("en"));
-        assert_eq!(lyr.lines.len(), 3);
-        assert!(lyr.lines[1].instrumental);
-    }
-
-    #[test]
-    fn music_ai_cache_roundtrip() {
-        let dir = std::env::temp_dir().join("erlik_music_ai_cache_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        let cues = vec![YtCaptionCue { start_ms: 500, end_ms: 2000, text: "Hello".into() }];
-        save_music_cached(&dir, "vid123", Some("en"), &cues);
-        let (lang, loaded) = load_music_cached(&dir, "vid123").expect("cache hit");
-        assert_eq!(lang.as_deref(), Some("en"));
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].text, "Hello");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

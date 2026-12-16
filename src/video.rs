@@ -324,6 +324,7 @@ fn parse_index(sidx: &[u8], after: u64) -> Option<Vec<Fragment>> {
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let size = be32(sidx, at)? & 0x7fff_ffff;
+        if size == 0 { return None; }
         out.push(Fragment { offset, size, start: time as f64 / timescale });
         offset += size as u64;
         time += be32(sidx, at + 4)? as u64;
@@ -1104,6 +1105,32 @@ impl VideoDecoder {
     }
 }
 
+enum FragmentPart {
+    Data(Vec<u8>),
+    End,
+}
+
+type FragmentMessage = (usize, u64, anyhow::Result<FragmentPart>);
+
+fn send_fragment_part(
+    tx: &crossbeam_channel::Sender<FragmentMessage>,
+    mut item: FragmentMessage,
+    stop: &AtomicBool,
+    seek_req: &Mutex<(u64, usize)>,
+    epoch: u64,
+) -> bool {
+    loop {
+        if stop.load(Ordering::Relaxed) || seek_req.lock().unwrap().0 != epoch {
+            return false;
+        }
+        match tx.send_timeout(item, Duration::from_millis(20)) {
+            Ok(()) => return true,
+            Err(crossbeam_channel::SendTimeoutError::Timeout(back)) => item = back,
+            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return false,
+        }
+    }
+}
+
 fn spawn_fragment_prefetcher(
     fragments: Vec<Fragment>,
     url: String,
@@ -1111,7 +1138,7 @@ fn spawn_fragment_prefetcher(
     user_agent: &'static str,
     stop: Arc<AtomicBool>,
     seek_req: Arc<Mutex<(u64, usize)>>,
-) -> crossbeam_channel::Receiver<(usize, u64, anyhow::Result<Vec<u8>>)> {
+) -> crossbeam_channel::Receiver<FragmentMessage> {
     let (tx, rx) = crossbeam_channel::bounded(3);
     std::thread::Builder::new()
         .name("video-dl".into())
@@ -1132,34 +1159,27 @@ fn spawn_fragment_prefetcher(
                 }
                 let f = fragments[cursor];
                 let mut dl = Download { rt: &rt, http: &http, url: &url, user_agent, from: f.offset, to: f.offset + f.size as u64 - 1, resp: None, tries: 0 };
-                let mut bytes = Vec::with_capacity(f.size as usize);
+                let mut bytes = Vec::new();
                 let res = loop {
                     if stop.load(Ordering::Relaxed) || seek_req.lock().unwrap().0 != epoch {
                         break None;
                     }
                     match dl.more(&mut bytes) {
-                        Ok(true) => {}
-                        Ok(false) => break Some(Ok(bytes)),
+                        Ok(true) => {
+                            let part = std::mem::take(&mut bytes);
+                            dl.from += part.len() as u64;
+                            if !send_fragment_part(&tx, (cursor, epoch, Ok(FragmentPart::Data(part))), &stop, &seek_req, epoch) {
+                                break None;
+                            }
+                        }
+                        Ok(false) => break Some(Ok(FragmentPart::End)),
                         Err(e) => break Some(Err(e)),
                     }
                 };
                 if let Some(res) = res {
                     let is_err = res.is_err();
-                    let mut msg = Some((cursor, epoch, res));
-                    while let Some(item) = msg.take() {
-                        if stop.load(Ordering::Relaxed) || seek_req.lock().unwrap().0 != epoch {
-                            break;
-                        }
-                        match tx.send_timeout(item, Duration::from_millis(20)) {
-                            Ok(()) => break,
-                            Err(crossbeam_channel::SendTimeoutError::Timeout(back)) => msg = Some(back),
-                            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return,
-                        }
-                    }
-                    if is_err {
-                        cursor = fragments.len();
-                    } else if seek_req.lock().unwrap().0 == epoch {
-                        cursor += 1;
+                    if send_fragment_part(&tx, (cursor, epoch, res), &stop, &seek_req, epoch) {
+                        if is_err { cursor = fragments.len(); } else { cursor += 1; }
                     }
                 }
             }
@@ -1219,34 +1239,45 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
             std::thread::sleep(Duration::from_millis(8));
             continue;
         }
-        let bytes = loop {
-            if shared.stop.load(Ordering::Relaxed) {
-                break 'play;
-            }
-            let clock = video_clock(status);
-            if let Some(at) = seek_target(&fragments, next, clock, showing_from(last_out), last_out) {
-                restart = Some(at);
-                continue 'play;
-            }
-            match rx.recv_timeout(Duration::from_millis(16)) {
-                Ok((idx, g, res)) if g == dl_gen && idx == next => break res?,
-                Ok(_) => continue,
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break 'play,
-            }
-        };
+        let idx = next;
         next += 1;
-        let samples = parse_fragment(&bytes, &track);
-        for sample in samples {
+        let mut bytes = Vec::new();
+        let mut samples: Vec<Sample> = Vec::new();
+        let mut decoded = 0usize;
+        let mut finished = false;
+        loop {
             if shared.stop.load(Ordering::Relaxed) {
                 break 'play;
             }
-            let Some(data) = bytes.get(sample.at..sample.at + sample.size) else { break };
             let clock = video_clock(status);
-            if let Some(at) = seek_target(&fragments, next - 1, clock, showing_from(last_out), last_out) {
+            if let Some(at) = seek_target(&fragments, idx, clock, showing_from(last_out), last_out) {
                 restart = Some(at);
                 continue 'play;
             }
+            if decoded == samples.len() {
+                let parsed = parse_fragment(&bytes, &track);
+                if parsed.len() > samples.len() { samples = parsed; }
+            }
+            let sample = samples.get(decoded);
+            let data = sample.and_then(|s| s.at.checked_add(s.size).and_then(|end| bytes.get(s.at..end)));
+            let (sample, data) = if let (Some(sample), Some(data)) = (sample, data) {
+                decoded += 1;
+                (sample, data)
+            } else {
+                if finished {
+                    anyhow::ensure!(!samples.is_empty() && decoded == samples.len(), "video fragment is incomplete or contains no frames");
+                    break;
+                }
+                match rx.recv_timeout(Duration::from_millis(16)) {
+                    Ok((i, g, res)) if g == dl_gen && i == idx => match res? {
+                        FragmentPart::Data(part) => bytes.extend_from_slice(&part),
+                        FragmentPart::End => finished = true,
+                    },
+                    Ok(_) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => {},
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break 'play,
+                }
+                continue;
+            };
             if waiting_since.is_none() && track.codec == VideoCodec::H264 && sample.pts < clock - LATE && disposable(data, track.nal_len) {
                 continue;
             }
@@ -1359,12 +1390,13 @@ impl Download<'_> {
             let got = self.rt.block_on(async {
                 if self.resp.is_none() {
                     let url = format!("{}&range={at}-{}", self.url.borrow(), self.to);
-                    self.resp = Some(self.http.get(&url).header("User-Agent", self.user_agent).timeout(Duration::from_secs(30)).send().await?.error_for_status()?);
+                    self.resp = Some(self.http.get(&url).header("User-Agent", self.user_agent).timeout(Duration::from_secs(30)).send().await.map_err(reqwest::Error::without_url)?.error_for_status().map_err(reqwest::Error::without_url)?);
                 }
-                anyhow::Ok(self.resp.as_mut().expect("just set").chunk().await?)
+                anyhow::Ok(self.resp.as_mut().expect("just set").chunk().await.map_err(reqwest::Error::without_url)?)
             });
             match got {
                 Ok(Some(chunk)) => {
+                    anyhow::ensure!(chunk.len() as u64 <= self.to - at + 1, "video range returned too many bytes");
                     buf.extend_from_slice(&chunk);
                     return Ok(true);
                 }
@@ -1378,6 +1410,9 @@ impl Download<'_> {
                 },
                 Err(e) => {
                     self.resp = None;
+                    if e.downcast_ref::<reqwest::Error>().and_then(|e| e.status()).is_some_and(|s| matches!(s.as_u16(), 403 | 410)) {
+                        return Err(e);
+                    }
                     // Not a try lost: the first host was never going to answer.
                     let next = unresponsive(&e).then(|| crate::stream::second_host(&self.url.borrow())).flatten();
                     if let Some(next) = next {
@@ -1614,6 +1649,34 @@ mod tests {
         assert_eq!(download().all().unwrap(), b"abc");
         assert!(url.borrow().contains("//rr2---sn-second.googlevideo.com:"));
         assert_eq!(download().all().unwrap(), b"abc");
+    }
+
+    #[test]
+    fn prefetch_delivers_data_before_the_fragment_finishes() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.read(&mut [0; 4096]).unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc").unwrap();
+            socket.flush().unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            socket.write_all(b"def").unwrap();
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let seek = Arc::new(Mutex::new((1, 0)));
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let rx = spawn_fragment_prefetcher(vec![Fragment { offset: 0, size: 6, start: 0.0 }], format!("http://{addr}/video?x=1"), http, crate::innertube::UA, stop.clone(), seek);
+        let first = rx.recv_timeout(Duration::from_secs(3)).expect("first bytes should arrive before the server sends the rest");
+        match first { (0, 1, Ok(FragmentPart::Data(bytes))) => assert_eq!(bytes, b"abc"), _ => panic!("expected first data"), }
+        release.send(()).unwrap();
+        let second = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        match second { (0, 1, Ok(FragmentPart::Data(bytes))) => assert_eq!(bytes, b"def"), _ => panic!("expected remaining data"), }
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), (0, 1, Ok(FragmentPart::End))));
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
     }
 
     #[test]

@@ -2200,26 +2200,12 @@ fn lyrics_panel(app: &mut App, ui: &mut Ui, rect: Rect, now: f64, centered: bool
         .or_else(|| app.lyrics_custom.then(|| set.sources.first()).flatten())
         .filter(|l| !hide_break_only || !l.lines.iter().all(|x| x.instrumental));
     if let Some(lyrics) = chosen {
-        let mut panel = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - 4.0));
-        if let Some((_, status)) = app.music_ai_status.as_ref().filter(|(vid, _)| vid == &id) {
-            let banner = Rect::from_min_max(panel.min, pos2(panel.right(), (panel.top() + 28.0).min(panel.bottom())));
-            let text = widgets::galley(ui, status, theme::semibold(12.5), app.accent_color(), (banner.width() - 8.0).max(40.0));
-            ui.painter().galley(pos2(banner.left() + 4.0, banner.center().y - text.size().y / 2.0), text, app.accent_color());
-            panel.min.y = banner.bottom() + 4.0;
-        }
+        let panel = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - 4.0));
         if lyrics.sync == Sync::None {
             plain_lyrics(app, ui, panel, lyrics);
         } else {
             synced(app, ui, panel, &id, lyrics, now, centered);
         }
-    } else if let Some((_, status)) = app.music_ai_status.as_ref().filter(|(vid, _)| vid == &id) {
-        let msg = status.clone();
-        ui.add_space(rect.height() * 0.35);
-        ui.vertical_centered(|ui| {
-            widgets::loader(ui);
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new(msg).font(theme::semibold(15.0)).color(app.accent_color()));
-        });
     } else {
         ui.add_space(rect.height() * 0.4);
         ui.vertical_centered(|ui| {
