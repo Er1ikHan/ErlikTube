@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use openh264::OpenH264API;
@@ -18,8 +18,8 @@ use openh264::formats::YUVSource;
 use crate::audio::AudioStatus;
 use crate::innertube::VideoStream;
 
-/// Frames kept ready: just under a second at 30fps so transient jitter doesn't stall playback.
-const READY: usize = 24;
+/// Frames kept ready: a full second at 30fps (half a second at 60fps) so jitter never stalls playback.
+const READY: usize = 30;
 /// Decoded this far behind the clock, a frame isn't worth converting: it would never show.
 const LATE: f64 = 0.10;
 /// The clock this far before what's waiting to show is a seek back.
@@ -513,6 +513,7 @@ pub fn content_uv(frame: &egui::ColorImage) -> Option<egui::Rect> {
 #[derive(Default)]
 struct Shared {
     frames: Mutex<VecDeque<Frame>>,
+    space: Condvar,
     stop: AtomicBool,
     failed: AtomicBool,
     first_frame_ready: AtomicBool,
@@ -566,7 +567,19 @@ impl Player {
         while frames.front().is_some_and(|f| f.pts <= now) {
             due = frames.pop_front();
         }
+        drop(frames);
+        if due.is_some() {
+            self.shared.space.notify_one();
+        }
         due
+    }
+
+    /// Time until the next buffered frame is due on the audio clock (`None` if buffer is empty).
+    pub fn next_due_in(&self) -> Option<Duration> {
+        let now = video_clock(&self.status) + 0.008;
+        let pts = self.shared.frames.lock().unwrap().front().map(|f| f.pts)?;
+        let delta = (pts - now).max(0.0);
+        Some(Duration::from_secs_f64(delta))
     }
 
     /// A first picture has been decoded, even if it is not yet due on the audio clock.
@@ -583,6 +596,7 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
+        self.shared.space.notify_all();
     }
 }
 
@@ -621,94 +635,124 @@ fn to_image(yuv: &openh264::decoder::DecodedYUV, colors: Colors) -> egui::ColorI
     let (ys, us, vs) = yuv.strides();
     let (y, u, v) = (yuv.y(), yuv.u(), yuv.v());
     let m = colors.to_rgb();
-    let mut pixels = vec![egui::Color32::BLACK; w * h];
+    let total = w * h;
+    let mut pixels: Vec<egui::Color32> = Vec::with_capacity(total);
+    let spare = &mut pixels.spare_capacity_mut()[..total];
+    let pairs = w / 2;
     let mut row = 0;
     while row + 1 < h {
         let crow = row >> 1;
-        let (yr0, yr1) = (&y[row * ys..], &y[(row + 1) * ys..]);
-        let (ur, vr) = (&u[crow * us..], &v[crow * vs..]);
-        let (out0, out1) = pixels[row * w..(row + 2) * w].split_at_mut(w);
-        let mut x = 0;
-        while x + 1 < w {
-            let cx = x >> 1;
+        let yr0 = &y[row * ys..row * ys + w];
+        let yr1 = &y[(row + 1) * ys..(row + 1) * ys + w];
+        let ur = &u[crow * us..crow * us + w.div_ceil(2)];
+        let vr = &v[crow * vs..crow * vs + w.div_ceil(2)];
+        let (out0, out1) = spare[row * w..(row + 2) * w].split_at_mut(w);
+        for cx in 0..pairs {
+            let x = cx * 2;
             let (u_val, v_val) = (ur[cx] as i32 - 128, vr[cx] as i32 - 128);
             let (rv, guv, bu) = (m.rv * v_val, m.gu * u_val + m.gv * v_val, m.bu * u_val);
-            out0[x] = m.rgb_with_chroma(yr0[x] as i32, rv, guv, bu);
-            out0[x + 1] = m.rgb_with_chroma(yr0[x + 1] as i32, rv, guv, bu);
-            out1[x] = m.rgb_with_chroma(yr1[x] as i32, rv, guv, bu);
-            out1[x + 1] = m.rgb_with_chroma(yr1[x + 1] as i32, rv, guv, bu);
-            x += 2;
+            out0[x].write(m.rgb_with_chroma(yr0[x] as i32, rv, guv, bu));
+            out0[x + 1].write(m.rgb_with_chroma(yr0[x + 1] as i32, rv, guv, bu));
+            out1[x].write(m.rgb_with_chroma(yr1[x] as i32, rv, guv, bu));
+            out1[x + 1].write(m.rgb_with_chroma(yr1[x + 1] as i32, rv, guv, bu));
         }
-        if x < w {
+        if w & 1 != 0 {
+            let x = w - 1;
             let cx = x >> 1;
-            let (u_val, v_val) = (ur[cx], vr[cx]);
-            out0[x] = m.rgb(yr0[x] as i32, u_val, v_val);
-            out1[x] = m.rgb(yr1[x] as i32, u_val, v_val);
+            out0[x].write(m.rgb(yr0[x] as i32, ur[cx], vr[cx]));
+            out1[x].write(m.rgb(yr1[x] as i32, ur[cx], vr[cx]));
         }
         row += 2;
     }
     if row < h {
         let crow = row >> 1;
-        let (yr, ur, vr) = (&y[row * ys..], &u[crow * us..], &v[crow * vs..]);
-        let out = &mut pixels[row * w..(row + 1) * w];
+        let yr = &y[row * ys..row * ys + w];
+        let ur = &u[crow * us..crow * us + w.div_ceil(2)];
+        let vr = &v[crow * vs..crow * vs + w.div_ceil(2)];
+        let out = &mut spare[row * w..(row + 1) * w];
         for x in 0..w {
-            out[x] = m.rgb(yr[x] as i32, ur[x >> 1], vr[x >> 1]);
+            out[x].write(m.rgb(yr[x] as i32, ur[x >> 1], vr[x >> 1]));
         }
     }
+    // SAFETY: every element in `0..total` was written above.
+    unsafe { pixels.set_len(total) };
     egui::ColorImage { size: [w, h], source_size: egui::vec2(w as f32, h as f32), pixels }
 }
 
 /// Convert NV12 (`Y` plane of height `coded_h` * `stride`, interleaved `UV` plane) into `ColorImage`
-/// cropped to visible `w x h`, using fast 2x2 luma/chroma blocks.
+/// cropped to visible `w x h`, using fast 2x2 luma/chroma blocks without redundant zero-init.
 fn nv12_to_image(buf: &[u8], stride: usize, coded_h: usize, w: usize, h: usize, colors: Colors) -> egui::ColorImage {
     let m = colors.to_rgb();
     let uv_base = stride.saturating_mul(coded_h);
-    let mut pixels = vec![egui::Color32::BLACK; w * h];
+    let total = w * h;
+    let mut pixels: Vec<egui::Color32> = Vec::with_capacity(total);
+    let spare = &mut pixels.spare_capacity_mut()[..total];
+    let pairs = w / 2;
     let mut row = 0;
     while row + 1 < h {
         let crow = row >> 1;
         let y0_off = row * stride;
         let y1_off = (row + 1) * stride;
         let uv_off = uv_base + crow * stride;
-        if y1_off + w > buf.len() || uv_off + (w & !1) > buf.len() {
-            break;
+        let uv_need = pairs * 2;
+        if y1_off + w > buf.len() || uv_off + uv_need > buf.len() {
+            for slot in &mut spare[row * w..] {
+                slot.write(egui::Color32::BLACK);
+            }
+            // SAFETY: all rows before `row` were written in the loop and the rest filled above.
+            unsafe { pixels.set_len(total) };
+            return egui::ColorImage { size: [w, h], source_size: egui::vec2(w as f32, h as f32), pixels };
         }
-        let (yr0, yr1) = (&buf[y0_off..], &buf[y1_off..]);
-        let uv_row = &buf[uv_off..];
-        let (out0, out1) = pixels[row * w..(row + 2) * w].split_at_mut(w);
-        let mut x = 0;
-        while x + 1 < w {
+        let yr0 = &buf[y0_off..y0_off + w];
+        let yr1 = &buf[y1_off..y1_off + w];
+        let uv_row = &buf[uv_off..uv_off + uv_need];
+        let (out0, out1) = spare[row * w..(row + 2) * w].split_at_mut(w);
+        for cx in 0..pairs {
+            let x = cx * 2;
             let (u_val, v_val) = (uv_row[x] as i32 - 128, uv_row[x + 1] as i32 - 128);
             let (rv, guv, bu) = (m.rv * v_val, m.gu * u_val + m.gv * v_val, m.bu * u_val);
-            out0[x] = m.rgb_with_chroma(yr0[x] as i32, rv, guv, bu);
-            out0[x + 1] = m.rgb_with_chroma(yr0[x + 1] as i32, rv, guv, bu);
-            out1[x] = m.rgb_with_chroma(yr1[x] as i32, rv, guv, bu);
-            out1[x + 1] = m.rgb_with_chroma(yr1[x + 1] as i32, rv, guv, bu);
-            x += 2;
+            out0[x].write(m.rgb_with_chroma(yr0[x] as i32, rv, guv, bu));
+            out0[x + 1].write(m.rgb_with_chroma(yr0[x + 1] as i32, rv, guv, bu));
+            out1[x].write(m.rgb_with_chroma(yr1[x] as i32, rv, guv, bu));
+            out1[x + 1].write(m.rgb_with_chroma(yr1[x + 1] as i32, rv, guv, bu));
         }
-        if x < w && uv_off + x + 1 < buf.len() {
-            let (u_val, v_val) = (uv_row[x] as i32 - 128, uv_row[x + 1] as i32 - 128);
-            let (rv, guv, bu) = (m.rv * v_val, m.gu * u_val + m.gv * v_val, m.bu * u_val);
-            out0[x] = m.rgb_with_chroma(yr0[x] as i32, rv, guv, bu);
-            out1[x] = m.rgb_with_chroma(yr1[x] as i32, rv, guv, bu);
+        if w & 1 != 0 {
+            let x = w - 1;
+            if uv_off + x + 1 < buf.len() {
+                let (u_val, v_val) = (buf[uv_off + x] as i32 - 128, buf[uv_off + x + 1] as i32 - 128);
+                let (rv, guv, bu) = (m.rv * v_val, m.gu * u_val + m.gv * v_val, m.bu * u_val);
+                out0[x].write(m.rgb_with_chroma(yr0[x] as i32, rv, guv, bu));
+                out1[x].write(m.rgb_with_chroma(yr1[x] as i32, rv, guv, bu));
+            } else {
+                out0[x].write(egui::Color32::BLACK);
+                out1[x].write(egui::Color32::BLACK);
+            }
         }
         row += 2;
     }
-    if row < h && row * stride + w <= buf.len() {
+    if row < h {
+        let out = &mut spare[row * w..(row + 1) * w];
         let crow = row >> 1;
-        let yr = &buf[row * stride..];
         let uv_off = uv_base + crow * stride;
-        let out = &mut pixels[row * w..(row + 1) * w];
-        if uv_off < buf.len() {
+        if row * stride + w <= buf.len() && uv_off < buf.len() {
+            let yr = &buf[row * stride..row * stride + w];
             let uv_row = &buf[uv_off..];
-            for (x, p) in out.iter_mut().enumerate() {
+            for (x, slot) in out.iter_mut().enumerate() {
                 let cx = x & !1;
                 if cx + 1 < uv_row.len() {
-                    *p = m.rgb(yr[x] as i32, uv_row[cx], uv_row[cx + 1]);
+                    slot.write(m.rgb(yr[x] as i32, uv_row[cx], uv_row[cx + 1]));
+                } else {
+                    slot.write(egui::Color32::BLACK);
                 }
+            }
+        } else {
+            for slot in out {
+                slot.write(egui::Color32::BLACK);
             }
         }
     }
+    // SAFETY: every element in `0..total` was initialized above.
+    unsafe { pixels.set_len(total) };
     egui::ColorImage { size: [w, h], source_size: egui::vec2(w as f32, h as f32), pixels }
 }
 
@@ -806,6 +850,7 @@ mod mf {
         stride: usize,
         out_buf_bytes: u32,
         provides_samples: bool,
+        out_sample: Option<IMFSample>,
     }
 
     impl MfDecoder {
@@ -844,6 +889,7 @@ mod mf {
                     stride: width.max(16) as usize,
                     out_buf_bytes: width.max(16) * height.max(16) * 2,
                     provides_samples: false,
+                    out_sample: None,
                 };
                 dec.select_nv12_output()?;
                 unsafe {
@@ -899,6 +945,7 @@ mod mf {
                 self.provides_samples = (info.dwFlags & prov_mask) != 0;
                 let min_nv12 = (self.stride * self.coded_h as usize * 3 / 2 + 4096) as u32;
                 self.out_buf_bytes = info.cbSize.max(min_nv12);
+                self.out_sample = None;
             }
             Ok(())
         }
@@ -910,7 +957,14 @@ mod mf {
             self.need_params = true;
         }
 
-        pub fn decode(&mut self, annex_b: &[u8], pts: f64, colors: Colors, out: &mut Vec<(f64, egui::ColorImage)>) -> anyhow::Result<()> {
+        pub fn decode(
+            &mut self,
+            annex_b: &[u8],
+            pts: f64,
+            colors: Colors,
+            drop_before: Option<f64>,
+            out: &mut Vec<(f64, Option<egui::ColorImage>)>,
+        ) -> anyhow::Result<()> {
             let prefix = if self.need_params && !self.params.is_empty() {
                 self.params.as_slice()
             } else {
@@ -941,24 +995,39 @@ mod mf {
             if let Err(ref e) = fed
                 && e.code() == MF_E_NOTACCEPTING
             {
-                self.drain(colors, out)?;
+                self.drain(colors, drop_before, out)?;
                 fed = unsafe { self.mft.ProcessInput(0, &sample, 0) };
             }
             fed?;
-            self.drain(colors, out)
+            self.drain(colors, drop_before, out)
         }
 
-        fn drain(&mut self, colors: Colors, out: &mut Vec<(f64, egui::ColorImage)>) -> anyhow::Result<()> {
+        fn take_reusable_sample(&mut self) -> anyhow::Result<IMFSample> {
+            if let Some(s) = self.out_sample.take() {
+                if let Ok(buf) = unsafe { s.GetBufferByIndex(0) } {
+                    let _ = unsafe { buf.SetCurrentLength(0) };
+                }
+                return Ok(s);
+            }
+            unsafe {
+                let buf = MFCreateMemoryBuffer(self.out_buf_bytes)?;
+                let s = MFCreateSample()?;
+                s.AddBuffer(&buf)?;
+                Ok(s)
+            }
+        }
+
+        fn drain(
+            &mut self,
+            colors: Colors,
+            drop_before: Option<f64>,
+            out: &mut Vec<(f64, Option<egui::ColorImage>)>,
+        ) -> anyhow::Result<()> {
             loop {
                 let alloc_sample = if self.provides_samples {
                     None
                 } else {
-                    unsafe {
-                        let buf = MFCreateMemoryBuffer(self.out_buf_bytes)?;
-                        let s = MFCreateSample()?;
-                        s.AddBuffer(&buf)?;
-                        Some(s)
-                    }
+                    Some(self.take_reusable_sample()?)
                 };
                 let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
                     dwStreamID: 0,
@@ -974,15 +1043,23 @@ mod mf {
                     Ok(()) => {
                         if let Some(s) = returned_sample {
                             let out_pts = unsafe { s.GetSampleTime().unwrap_or(0) } as f64 / 10_000_000.0;
-                            let buf = unsafe { s.ConvertToContiguousBuffer()? };
-                            unsafe {
-                                let mut ptr = std::ptr::null_mut();
-                                let mut len = 0u32;
-                                buf.Lock(&mut ptr, None, Some(&mut len))?;
-                                let slice = std::slice::from_raw_parts(ptr, len as usize);
-                                let img = nv12_to_image(slice, self.stride, self.coded_h as usize, self.display_w as usize, self.display_h as usize, colors);
-                                let _ = buf.Unlock();
-                                out.push((out_pts, img));
+                            if drop_before.is_some_and(|cut| out_pts < cut) {
+                                // Skip locking and NV12->RGBA conversion for frames already behind the clock.
+                                out.push((out_pts, None));
+                            } else {
+                                let buf = unsafe { s.ConvertToContiguousBuffer()? };
+                                unsafe {
+                                    let mut ptr = std::ptr::null_mut();
+                                    let mut len = 0u32;
+                                    buf.Lock(&mut ptr, None, Some(&mut len))?;
+                                    let slice = std::slice::from_raw_parts(ptr, len as usize);
+                                    let img = nv12_to_image(slice, self.stride, self.coded_h as usize, self.display_w as usize, self.display_h as usize, colors);
+                                    let _ = buf.Unlock();
+                                    out.push((out_pts, Some(img)));
+                                }
+                            }
+                            if !self.provides_samples {
+                                self.out_sample = Some(s);
                             }
                         }
                     }
@@ -990,6 +1067,9 @@ mod mf {
                         self.select_nv12_output()?;
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                        if !self.provides_samples && let Some(s) = returned_sample {
+                            self.out_sample = Some(s);
+                        }
                         break;
                     }
                     Err(e) => return Err(e.into()),
@@ -1084,12 +1164,19 @@ impl VideoDecoder {
         }
     }
 
-    fn decode(&mut self, annex_b: &[u8], sample_pts: f64, colors: Colors, out: &mut Vec<(f64, egui::ColorImage)>) {
+    fn decode(
+        &mut self,
+        annex_b: &[u8],
+        sample_pts: f64,
+        colors: Colors,
+        drop_before: Option<f64>,
+        out: &mut Vec<(f64, Option<egui::ColorImage>)>,
+    ) {
         out.clear();
         match self {
             #[cfg(windows)]
             Self::Mf(d) => {
-                let _ = d.decode(annex_b, sample_pts, colors, out);
+                let _ = d.decode(annex_b, sample_pts, colors, drop_before, out);
             }
             Self::OpenH264 { dec, pending } => {
                 let Ok(decoded) = dec.decode(annex_b) else { return };
@@ -1098,17 +1185,21 @@ impl VideoDecoder {
                     pending.pop();
                 }
                 if let (Some(yuv), Some(Pts(pts))) = (decoded, pending.pop()) {
-                    out.push((pts, to_image(&yuv, colors)));
+                    if drop_before.is_some_and(|cut| pts < cut) {
+                        out.push((pts, None));
+                    } else {
+                        out.push((pts, Some(to_image(&yuv, colors))));
+                    }
                 }
             }
         }
     }
 }
 
-// Bound memory by splitting response chunks: up to 8 MiB of compressed video can
-// be fetched ahead while the decoder works, without waiting for a full fragment.
+// Bound memory by splitting response chunks: up to 16 MiB of compressed video can
+// be fetched ahead while the decoder works, so high-bitrate fragment boundaries never stall.
 const PREFETCH_PART_BYTES: usize = 64 * 1024;
-const PREFETCH_PARTS: usize = 128;
+const PREFETCH_PARTS: usize = 256;
 
 enum FragmentPart {
     Data(Vec<u8>),
@@ -1224,13 +1315,13 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
     let _dl_guard = StopGuard(dl_stop.clone());
     let rx = spawn_fragment_prefetcher(fragments.clone(), url.into_inner(), http.clone(), stream.user_agent, dl_stop, seek_req.clone());
 
-    let ready_cap = if stream.height >= 2160 { 6 } else if stream.height >= 1440 { 12 } else { READY };
+    let ready_cap = if stream.height >= 2160 { 8 } else if stream.height >= 1440 { 16 } else { READY };
     let mut next = start_frag;
     let mut last_out = fragments[next].start;
     let mut restart = None;
     let mut consecutive_late: u32 = 0;
     let mut waiting_since = Some((std::time::Instant::now(), fragments[next].start));
-    let mut decoded_batch: Vec<(f64, egui::ColorImage)> = Vec::new();
+    let mut decoded_batch: Vec<(f64, Option<egui::ColorImage>)> = Vec::new();
     let showing_from = |last_out: f64| shared.frames.lock().unwrap().front().map_or(last_out, |f| f.pts);
     'play: while !shared.stop.load(Ordering::Relaxed) {
         let clock = video_clock(status);
@@ -1245,13 +1336,16 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
             *seek_req.lock().unwrap() = (dl_gen, at);
             while rx.try_recv().is_ok() {}
         }
-        if shared.frames.lock().unwrap().len() >= ready_cap || next >= fragments.len() {
-            std::thread::sleep(Duration::from_millis(8));
-            continue;
+        {
+            let frames = shared.frames.lock().unwrap();
+            if frames.len() >= ready_cap || next >= fragments.len() {
+                let _ = shared.space.wait_timeout(frames, Duration::from_millis(8)).unwrap();
+                continue;
+            }
         }
         let idx = next;
         next += 1;
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(fragments[idx].size as usize);
         let mut samples: Vec<Sample> = Vec::new();
         let mut decoded = 0usize;
         let mut finished = false;
@@ -1278,9 +1372,21 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
                     anyhow::ensure!(!samples.is_empty() && decoded == samples.len(), "video fragment is incomplete or contains no frames");
                     break;
                 }
-                match rx.recv_timeout(Duration::from_millis(16)) {
+                match rx.recv_timeout(Duration::from_millis(8)) {
                     Ok((i, g, res)) if g == dl_gen && i == idx => match res? {
-                        FragmentPart::Data(part) => bytes.extend_from_slice(&part),
+                        FragmentPart::Data(part) => {
+                            bytes.extend_from_slice(&part);
+                            // Drain any already-buffered chunks for this fragment without re-looping.
+                            while !finished {
+                                match rx.try_recv() {
+                                    Ok((ii, gg, Ok(FragmentPart::Data(p)))) if gg == dl_gen && ii == idx => bytes.extend_from_slice(&p),
+                                    Ok((ii, gg, Ok(FragmentPart::End))) if gg == dl_gen && ii == idx => finished = true,
+                                    Ok((ii, gg, Err(e))) if gg == dl_gen && ii == idx => return Err(e),
+                                    Ok(_) => {},
+                                    Err(_) => break,
+                                }
+                            }
+                        }
                         FragmentPart::End => finished = true,
                     },
                     Ok(_) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => {},
@@ -1296,12 +1402,13 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
             } else {
                 std::borrow::Cow::Borrowed(data)
             };
-            decoder.decode(&raw_input, sample.pts, track.colors, &mut decoded_batch);
+            let drop_before = waiting_since.is_none().then_some(clock - LATE);
+            decoder.decode(&raw_input, sample.pts, track.colors, drop_before, &mut decoded_batch);
             for (pts, image) in decoded_batch.drain(..) {
                 last_out = pts;
                 let clock = video_clock(status);
                 let first_frame = waiting_since.is_some();
-                if !first_frame && pts < clock - LATE {
+                let Some(image) = image.filter(|_| first_frame || pts >= clock - LATE) else {
                     if pts < clock - 0.6 {
                         consecutive_late += 1;
                         if consecutive_late >= 15 {
@@ -1313,7 +1420,7 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
                         }
                     }
                     continue;
-                }
+                };
                 consecutive_late = 0;
                 let frame = Frame { pts, image };
                 loop {
@@ -1325,12 +1432,13 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
                         restart = Some(at);
                         continue 'play;
                     }
-                    if shared.frames.lock().unwrap().len() < ready_cap {
+                    let mut frames = shared.frames.lock().unwrap();
+                    if frames.len() < ready_cap {
+                        frames.push_back(frame);
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(6));
+                    let _ = shared.space.wait_timeout(frames, Duration::from_millis(8)).unwrap();
                 }
-                shared.frames.lock().unwrap().push_back(frame);
                 shared.first_frame_ready.store(true, Ordering::Release);
                 if let Some((since, from)) = waiting_since.take() {
                     log::info!("video: picture {:.0} ms after starting at {from:.1} s", since.elapsed().as_secs_f64() * 1000.0);
@@ -2073,18 +2181,25 @@ mod tests {
 
         let mut mf = super::mf::MfDecoder::new(&[], w as u32, h as u32).unwrap();
         let mut out = Vec::new();
-        mf.decode(&stream, 1.25, Colors::default(), &mut out).unwrap();
+        mf.decode(&stream, 1.25, Colors::default(), None, &mut out).unwrap();
         if out.is_empty() {
             // MFT may hold the first frame until another input or flush.
             let stream2 = enc.encode(&yuv).unwrap().to_vec();
-            mf.decode(&stream2, 1.29, Colors::default(), &mut out).unwrap();
+            mf.decode(&stream2, 1.29, Colors::default(), None, &mut out).unwrap();
         }
         assert!(!out.is_empty(), "MF H.264 decoder returned no frames");
         let (pts, img) = &out[0];
+        let img = img.as_ref().expect("frame should be converted when not dropped");
         assert!((*pts - 1.25).abs() < 0.01, "pts={pts}");
         assert_eq!(img.size, [w, h]);
         assert!(img.pixels[4 * w + 4].r() > 170, "left pixel={:?}", img.pixels[4 * w + 4]);
         assert!(img.pixels[4 * w + w - 4].b() > 150, "right pixel={:?}", img.pixels[4 * w + w - 4]);
+
+        // Late frames must skip NV12->RGBA conversion and return None for the image.
+        out.clear();
+        let stream3 = enc.encode(&yuv).unwrap().to_vec();
+        mf.decode(&stream3, 1.33, Colors::default(), Some(2.0), &mut out).unwrap();
+        assert!(out.iter().all(|(_, img)| img.is_none()), "late frames should skip conversion");
     }
 
     #[cfg(windows)]

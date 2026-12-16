@@ -67,6 +67,61 @@ impl YtCcColor {
     }
 }
 
+/// How many watched videos keep their thumbnail progress bar.
+const WATCH_PROGRESS_KEPT: usize = 500;
+
+/// Saved watch ratio (`0.0..=1.0`) per video ID, oldest first.
+#[derive(Default, Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct WatchProgress(Vec<(String, f32)>);
+
+impl WatchProgress {
+    /// Record playback progress for `id` at `at_secs` out of `duration_secs`.
+    /// Ignores the first second so opening a previously watched video does not wipe its bar.
+    pub fn note(&mut self, id: &str, at_secs: f32, duration_secs: f32) {
+        if id.is_empty() || !at_secs.is_finite() || !duration_secs.is_finite() || duration_secs <= 0.0 || at_secs < 1.0 {
+            return;
+        }
+        let raw = (at_secs / duration_secs).clamp(0.0, 1.0);
+        let ratio = if raw >= 0.98 { 1.0 } else { raw };
+        self.set_ratio(id, ratio);
+    }
+
+    /// Mark `id` as watched to completion (`1.0`).
+    pub fn mark_completed(&mut self, id: &str) {
+        if !id.is_empty() {
+            self.set_ratio(id, 1.0);
+        }
+    }
+
+    fn set_ratio(&mut self, id: &str, ratio: f32) {
+        let ratio = ratio.clamp(0.0, 1.0);
+        if let Some(pos) = self.0.iter().position(|(k, _)| k == id) {
+            self.0.remove(pos);
+        }
+        self.0.push((id.to_owned(), ratio));
+        if self.0.len() > WATCH_PROGRESS_KEPT {
+            let extra = self.0.len() - WATCH_PROGRESS_KEPT;
+            self.0.drain(..extra);
+        }
+    }
+
+    /// Local saved watch ratio (`0.0..=1.0`) for `id`, if > 0.
+    pub fn ratio(&self, id: &str) -> Option<f32> {
+        self.0
+            .iter()
+            .rev()
+            .find(|(k, _)| k == id)
+            .map(|&(_, r)| r)
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .map(|r| r.clamp(0.0, 1.0))
+    }
+
+    /// Prefer local saved watch progress, falling back to YouTube's reported progress.
+    pub fn effective_ratio(&self, id: &str, remote: Option<f32>) -> Option<f32> {
+        self.ratio(id).or_else(|| remote.filter(|r| r.is_finite() && *r > 0.0).map(|r| r.clamp(0.0, 1.0)))
+    }
+}
+
 pub struct YtState {
     pub home_chip: Option<String>,
     pub shorts_hidden: bool,
@@ -141,6 +196,7 @@ pub struct YtState {
     pub cc_cues: Vec<YtCaptionCue>,
     pub cc_loading: bool,
     pub cc_ai_status: Option<String>,
+    pub watch_progress: WatchProgress,
 }
 
 impl Default for YtState {
@@ -206,6 +262,7 @@ impl Default for YtState {
             cc_cues: Vec::new(),
             cc_loading: false,
             cc_ai_status: None,
+            watch_progress: WatchProgress::default(),
         }
     }
 }
@@ -231,6 +288,9 @@ impl YtState {
         if let Some(col) = get("yt_cc_text_color") {
             s.cc_text_color = YtCcColor::from_key(&col);
         }
+        if let Some(wp) = get("yt_watch_progress").and_then(|j| serde_json::from_str(&j).ok()) {
+            s.watch_progress = wp;
+        }
         s
     }
 
@@ -241,6 +301,7 @@ impl YtState {
         storage.set_string("yt_cc_font_scale", format!("{:.2}", self.cc_font_scale));
         storage.set_string("yt_cc_bg_opacity", format!("{:.2}", self.cc_bg_opacity));
         storage.set_string("yt_cc_text_color", self.cc_text_color.key().to_owned());
+        storage.set_string("yt_watch_progress", serde_json::to_string(&self.watch_progress).unwrap_or_default());
     }
 
     pub fn feed_for(&self, kind: YtLibKind) -> Option<&YtFeedPage> {
@@ -1346,6 +1407,7 @@ pub(super) fn watch(app: &mut App, ui: &mut Ui, video_id: &str, _now: f64) {
                 views: None,
                 published: None,
                 is_live: false,
+                watched_ratio: None,
             };
             app.yt_state.audio_only = false;
             app.picked = true;
@@ -1999,6 +2061,9 @@ fn watch_queue_panel(app: &mut App, ui: &mut Ui) {
                     let thumb_r = Rect::from_min_size(pos2(r.left() + 24.0, r.top() + 5.0), vec2(78.0, 44.0));
                     let thumb_url = format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", tr.id);
                     paint_thumb_16_9(ui, thumb_r, &thumb_url, 5.0);
+                    if let Some(ratio) = app.yt_state.watch_progress.ratio(&tr.id) {
+                        paint_watch_progress_bar(ui, thumb_r, ratio, 5.0);
+                    }
 
                     let ctl_reserve = if row_hov { 76.0 } else { 8.0 };
                     let tx = thumb_r.right() + 8.0;
@@ -2110,8 +2175,12 @@ fn watch_related(app: &mut App, ui: &mut Ui, wd: Option<&YtWatchData>) {
         let thumb_r = Rect::from_min_size(r.min + vec2(4.0, 4.0), vec2(132.0, 74.0));
         let fallback_url = format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", v.id);
         paint_thumb_cover(ui, thumb_r, &yt_video_thumb(v), &fallback_url, 6.0);
+        let progress = (!v.is_live).then(|| app.yt_state.watch_progress.effective_ratio(&v.id, v.watched_ratio)).flatten();
+        if let Some(ratio) = progress {
+            paint_watch_progress_bar(ui, thumb_r, ratio, 6.0);
+        }
         if let Some(dur) = &v.duration {
-            paint_duration_badge(ui, thumb_r, dur, v.is_live);
+            paint_duration_badge(ui, thumb_r, dur, v.is_live, progress.is_some());
         }
         let mut quick_clicked = false;
         if hov {
@@ -2439,6 +2508,9 @@ fn short_card(app: &mut App, ui: &mut Ui, v: &YtVideo, list: &[YtVideo], card_w:
     let thumb_r = Rect::from_min_size(rect.min, vec2(card_w, thumb_h));
     let fallback_url = format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", v.id);
     paint_thumb_cover(ui, thumb_r, &short_thumb_url(v), &fallback_url, 12.0);
+    if let Some(ratio) = app.yt_state.watch_progress.effective_ratio(&v.id, v.watched_ratio) {
+        paint_watch_progress_bar(ui, thumb_r, ratio, 12.0);
+    }
     if h > 0.05 {
         ui.painter().circle_filled(thumb_r.center(), 18.0, theme::shade(0.65 * h));
         widgets::icon_at(ui, thumb_r.center(), icon::PLAY, 17.0, Color32::from_rgba_unmultiplied(255, 255, 255, (240.0 * h) as u8));
@@ -2490,6 +2562,7 @@ pub(super) fn shorts_viewer(app: &mut App, ui: &mut Ui, video_id: &str, now: f64
                     views: None,
                     published: None,
                     is_live: false,
+                    watched_ratio: None,
                 });
             app.yt_state.shorts_feed.insert(0, entry);
             app.yt_state.shorts_index = 0;
@@ -2850,8 +2923,12 @@ fn video_grid(app: &mut App, ui: &mut Ui, videos: &[YtVideo]) {
                 let thumb_r = Rect::from_min_size(rect.min, vec2(card_w, thumb_h));
                 let fallback_url = format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", v.id);
                 paint_thumb_cover(ui, thumb_r, &yt_video_thumb(v), &fallback_url, 10.0);
+                let progress = (!v.is_live).then(|| app.yt_state.watch_progress.effective_ratio(&v.id, v.watched_ratio)).flatten();
+                if let Some(ratio) = progress {
+                    paint_watch_progress_bar(ui, thumb_r, ratio, 10.0);
+                }
                 if let Some(dur) = &v.duration {
-                    paint_duration_badge(ui, thumb_r, dur, v.is_live);
+                    paint_duration_badge(ui, thumb_r, dur, v.is_live, progress.is_some());
                 }
                 if h > 0.05 {
                     ui.painter().circle_filled(thumb_r.center(), 20.0, theme::shade(0.65 * h));
@@ -2928,7 +3005,7 @@ fn playlist_grid(app: &mut App, ui: &mut Ui, playlists: &[YtPlaylistItem]) {
                 let thumb_r = Rect::from_min_size(rect.min, vec2(card_w, thumb_h));
                 paint_thumb_16_9(ui, thumb_r, pl.thumb.as_deref().unwrap_or(""), 10.0);
                 if let Some(cnt) = &pl.count {
-                    paint_duration_badge(ui, thumb_r, cnt, false);
+                    paint_duration_badge(ui, thumb_r, cnt, false, false);
                 }
                 widgets::text_at_elided(ui, pos2(rect.left() + 2.0, thumb_r.bottom() + 8.0), &pl.title, theme::semibold(13.5), theme::text(), card_w - 4.0);
                 if let Some(ch) = &pl.channel {
@@ -2943,11 +3020,36 @@ fn playlist_grid(app: &mut App, ui: &mut Ui, playlists: &[YtPlaylistItem]) {
     }
 }
 
-fn paint_duration_badge(ui: &Ui, thumb: Rect, label: &str, is_live: bool) {
+/// YouTube-style red watch progress bar flush along the bottom of a video thumbnail.
+fn paint_watch_progress_bar(ui: &Ui, thumb: Rect, ratio: f32, radius: f32) {
+    if !ratio.is_finite() || ratio <= 0.0 || thumb.width() <= 0.0 {
+        return;
+    }
+    let ratio = ratio.clamp(0.0, 1.0);
+    let bar_h = if thumb.height() < 60.0 { 3.0 } else { 4.0 };
+    let track = Rect::from_min_max(pos2(thumb.left(), thumb.bottom() - bar_h), thumb.max);
+    let fill_w = (thumb.width() * ratio).max(4.0).min(thumb.width());
+    let fill = Rect::from_min_max(track.min, pos2(track.left() + fill_w, track.bottom()));
+    let sw = radius.clamp(0.0, 4.0) as u8;
+    let se = if fill_w >= thumb.width() - 0.5 { sw } else { 0 };
+    ui.painter().rect_filled(
+        track,
+        CornerRadius { nw: 0, ne: 0, sw, se: sw },
+        Color32::from_rgba_unmultiplied(20, 20, 24, 185),
+    );
+    ui.painter().rect_filled(
+        fill,
+        CornerRadius { nw: 0, ne: 0, sw, se },
+        Color32::from_rgb(255, 0, 51),
+    );
+}
+
+fn paint_duration_badge(ui: &Ui, thumb: Rect, label: &str, is_live: bool, has_progress: bool) {
     let g = ui.painter().layout_no_wrap(label.to_owned(), theme::semibold(11.0), Color32::WHITE);
     let pad = vec2(6.0, 3.0);
     let size = g.size() + pad * 2.0;
-    let badge = Rect::from_min_size(pos2(thumb.right() - size.x - 6.0, thumb.bottom() - size.y - 6.0), size);
+    let bottom_pad = if has_progress { 8.0 } else { 6.0 };
+    let badge = Rect::from_min_size(pos2(thumb.right() - size.x - 6.0, thumb.bottom() - size.y - bottom_pad), size);
     let bg = if is_live { Color32::from_rgb(215, 30, 50) } else { Color32::from_rgba_unmultiplied(10, 10, 14, 210) };
     ui.painter().rect_filled(badge, CornerRadius::same(4), bg);
     ui.painter().galley(badge.min + pad, g, Color32::WHITE);
@@ -3172,4 +3274,80 @@ pub(super) fn floating_miniplayer(app: &mut App, ctx: &egui::Context, _now: f64)
                     }
                 });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WATCH_PROGRESS_KEPT, WatchProgress, YtState};
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct MemStorage(HashMap<String, String>);
+
+    impl eframe::Storage for MemStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_owned(), value);
+        }
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn watch_progress_records_updates_completes_and_caps() {
+        let mut wp = WatchProgress::default();
+        assert_eq!(wp.ratio("vid1"), None);
+
+        // Under 1 second is ignored so opening a video doesn't clobber existing progress.
+        wp.note("vid1", 0.5, 100.0);
+        assert_eq!(wp.ratio("vid1"), None);
+
+        wp.note("vid1", 35.0, 100.0);
+        assert!((wp.ratio("vid1").unwrap() - 0.35).abs() < 1e-5);
+
+        // Re-opening at 0.4s keeps previously saved 35%.
+        wp.note("vid1", 0.4, 100.0);
+        assert!((wp.ratio("vid1").unwrap() - 0.35).abs() < 1e-5);
+
+        // Near-end snaps to 100%.
+        wp.note("vid1", 98.5, 100.0);
+        assert_eq!(wp.ratio("vid1"), Some(1.0));
+
+        // Explicit completion sets 100%.
+        wp.mark_completed("vid2");
+        assert_eq!(wp.ratio("vid2"), Some(1.0));
+
+        // Local progress overrides remote, and falls back to remote when absent.
+        assert_eq!(wp.effective_ratio("vid1", Some(0.2)), Some(1.0));
+        assert!((wp.effective_ratio("remote_only", Some(0.42)).unwrap() - 0.42).abs() < 1e-5);
+        assert_eq!(wp.effective_ratio("unwatched", None), None);
+
+        // Oldest entries are evicted past WATCH_PROGRESS_KEPT.
+        for i in 0..=WATCH_PROGRESS_KEPT {
+            wp.note(&format!("v{i}"), 10.0, 100.0);
+        }
+        assert_eq!(wp.ratio("vid1"), None);
+        assert_eq!(wp.ratio("v0"), None);
+        assert!(wp.ratio("v1").is_some());
+        assert!(wp.ratio(&format!("v{WATCH_PROGRESS_KEPT}")).is_some());
+    }
+
+    #[test]
+    fn watch_progress_persists_across_restart() {
+        let mut state = YtState::default();
+        state.watch_progress.note("dQw4w9WgXcQ", 90.0, 212.0);
+        state.watch_progress.mark_completed("9bZkp7q19f0");
+
+        let mut storage = MemStorage::default();
+        state.save(&mut storage);
+
+        let reloaded = YtState::load(&|k| storage.0.get(k).cloned());
+        let r1 = reloaded.watch_progress.ratio("dQw4w9WgXcQ").expect("saved partial progress");
+        assert!((r1 - (90.0 / 212.0)).abs() < 1e-4);
+        assert_eq!(reloaded.watch_progress.ratio("9bZkp7q19f0"), Some(1.0));
+    }
 }

@@ -2181,7 +2181,13 @@ pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::mod
         }
     }
     if app.playing() {
-        super::pace::repaint_after(ctx, std::time::Duration::from_millis(16));
+        // Avoid double-sleeping in `frame_pace`; let vsync and `next_due_in` set the cadence.
+        app.full_rate_frame = true;
+        match player.next_due_in() {
+            Some(wait) if wait <= std::time::Duration::from_millis(4) => ctx.request_repaint(),
+            Some(wait) => super::pace::repaint_after(ctx, wait.min(std::time::Duration::from_millis(33))),
+            None => super::pace::repaint_after(ctx, std::time::Duration::from_millis(8)),
+        }
     } else if app.video_frame.is_none() {
         // Paused or still loading: the first frame shows ASAP.
         ctx.request_repaint_after(std::time::Duration::from_millis(33));

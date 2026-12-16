@@ -2544,6 +2544,20 @@ impl eframe::App for App {
         }
         self.skip_segments(ctx, now);
         self.keep_looping(ctx);
+        if !self.buffering
+            && !self.jam.guest()
+            && let Some(id) = self.left_from.as_deref()
+        {
+            let at_f = self.current_at().as_secs_f32();
+            let dur_f = self.audio.status.duration_ms.load(Ordering::Relaxed) as f32 / 1000.0;
+            if at_f >= 1.0 && dur_f > 0.0 {
+                let ratio = (at_f / dur_f).clamp(0.0, 1.0);
+                if self.yt_state.watch_progress.ratio(id).is_none_or(|r| (r - ratio).abs() >= 0.005) {
+                    let id = id.to_owned();
+                    self.yt_state.watch_progress.note(&id, at_f, dur_f);
+                }
+            }
+        }
         hotkeys::poll(self, ctx, frame);
         // System media controls and taskbar buttons follow the player however it changed.
         let playing = self.playing() || self.buffering;
@@ -3340,6 +3354,10 @@ impl eframe::App for App {
         storage.set_string("seek_knob_always", b(self.seek_knob_always));
         storage.set_string("centered_search_bar", b(self.centered_search_bar));
         storage.set_string("time_left", b(self.time_left));
+        let test_run = std::env::var_os("YTM_BACKGROUND").is_some() && std::env::var_os("YTM_SAVE_SESSION").is_none();
+        if !test_run {
+            self.note_where_left();
+        }
         self.yt_state.save(storage);
         storage.set_string("sponsorblock", b(self.sponsorblock));
         storage.set_string("download_liked", b(self.download_liked));
@@ -3371,12 +3389,10 @@ impl eframe::App for App {
         storage.set_string("np_art", b(self.np_tab == NpTab::Art));
         // Background test runs leave the user's real "last song" alone unless asked, and
         // where long tracks were left.
-        let test_run = std::env::var_os("YTM_BACKGROUND").is_some() && std::env::var_os("YTM_SAVE_SESSION").is_none();
         if let Some(s) = self.session_json().filter(|_| !test_run) {
             storage.set_string(SESSION_KEY, s);
         }
         if !test_run {
-            self.note_where_left();
             storage.set_string("resume_points", serde_json::to_string(&self.resume).unwrap_or_default());
             storage.set_string("playlist_left_at", serde_json::to_string(&self.left_lists).unwrap_or_default());
         }

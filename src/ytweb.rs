@@ -74,6 +74,7 @@ pub struct YtVideo {
     pub views: Option<String>,
     pub published: Option<String>,
     pub is_live: bool,
+    pub watched_ratio: Option<f32>,
 }
 
 impl YtVideo {
@@ -934,13 +935,19 @@ fn video_from_renderer(r: &Value) -> Option<YtVideo> {
     let thumbs = thumbs_of(&r["thumbnail"]);
 
     let mut duration = non_empty_text(&r["lengthText"]);
-    if duration.is_none() {
-        if let Some(overlays) = r["thumbnailOverlays"].as_array() {
-            for ov in overlays {
-                if let Some(t) = non_empty_text(&ov["thumbnailOverlayTimeStatusRenderer"]["text"]) {
-                    duration = Some(t);
-                    break;
-                }
+    let mut watched_ratio = None;
+    if let Some(overlays) = r["thumbnailOverlays"].as_array() {
+        for ov in overlays {
+            if duration.is_none()
+                && let Some(t) = non_empty_text(&ov["thumbnailOverlayTimeStatusRenderer"]["text"])
+            {
+                duration = Some(t);
+            }
+            if watched_ratio.is_none()
+                && let Some(pct) = ov["thumbnailOverlayResumePlaybackRenderer"]["percentDurationWatched"].as_f64()
+                && pct > 0.0
+            {
+                watched_ratio = Some((pct as f32 / 100.0).clamp(0.0, 1.0));
             }
         }
     }
@@ -965,6 +972,7 @@ fn video_from_renderer(r: &Value) -> Option<YtVideo> {
         views,
         published,
         is_live,
+        watched_ratio,
     })
 }
 
@@ -1008,15 +1016,26 @@ fn video_from_lockup(l: &Value) -> Option<YtVideo> {
     let thumb_vm = &l["contentImage"]["thumbnailViewModel"];
     let thumbs = thumbs_of(&thumb_vm["image"]);
     let mut duration = None;
+    let mut watched_ratio = None;
     if let Some(overlays) = thumb_vm["overlays"].as_array() {
         for ov in overlays {
-            if let Some(badges) = ov["thumbnailBottomOverlayViewModel"]["badges"].as_array() {
+            if duration.is_none()
+                && let Some(badges) = ov["thumbnailBottomOverlayViewModel"]["badges"].as_array()
+            {
                 for b in badges {
                     if let Some(t) = non_empty_text(&b["thumbnailBadgeViewModel"]["text"]) {
                         duration = Some(t);
                         break;
                     }
                 }
+            }
+            if watched_ratio.is_none()
+                && let Some(pct) = ov["thumbnailBottomOverlayViewModel"]["progressBar"]["thumbnailOverlayProgressBarViewModel"]["startPercent"]
+                    .as_f64()
+                    .or_else(|| ov["thumbnailOverlayProgressBarViewModel"]["startPercent"].as_f64())
+                && pct > 0.0
+            {
+                watched_ratio = Some((pct as f32 / 100.0).clamp(0.0, 1.0));
             }
         }
     }
@@ -1041,6 +1060,7 @@ fn video_from_lockup(l: &Value) -> Option<YtVideo> {
         views,
         published,
         is_live,
+        watched_ratio,
     })
 }
 
@@ -1181,6 +1201,7 @@ fn video_from_shorts_lockup(s: &Value) -> Option<YtVideo> {
         views,
         published: None,
         is_live: false,
+        watched_ratio: None,
     })
 }
 
@@ -1515,6 +1536,7 @@ pub(crate) fn parse_reel_sequence_page(v: &Value) -> YtShortsPage {
                 views,
                 published: None,
                 is_live: false,
+                watched_ratio: None,
             });
         }
     }
@@ -1750,6 +1772,7 @@ fn parse_watch_next(video_id: &str, v: &Value) -> YtWatchData {
             views: views.clone(),
             published: date.clone(),
             is_live: false,
+            watched_ratio: None,
         });
     }
     data.description = description;
@@ -2356,6 +2379,40 @@ mod tests {
         assert_eq!(page.videos.len(), 2);
         assert_eq!(page.videos[0].id, "vid11111111");
         assert_eq!(page.videos[1].id, "srt22222222");
+    }
+
+    #[test]
+    fn parses_remote_watched_ratio_from_renderer_and_lockup() {
+        let renderer = json!({
+            "videoId": "dQw4w9WgXcQ",
+            "title": { "simpleText": "Watched Video" },
+            "lengthText": { "simpleText": "4:00" },
+            "thumbnailOverlays": [
+                { "thumbnailOverlayResumePlaybackRenderer": { "percentDurationWatched": 64 } }
+            ]
+        });
+        let v1 = video_from_renderer(&renderer).expect("renderer video");
+        assert!((v1.watched_ratio.unwrap() - 0.64).abs() < 1e-5);
+
+        let lockup = json!({
+            "contentId": "9bZkp7q19f0",
+            "metadata": { "lockupMetadataViewModel": { "title": { "content": "Lockup Watched" } } },
+            "contentImage": {
+                "thumbnailViewModel": {
+                    "overlays": [
+                        {
+                            "thumbnailBottomOverlayViewModel": {
+                                "progressBar": {
+                                    "thumbnailOverlayProgressBarViewModel": { "startPercent": 35 }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        let v2 = video_from_lockup(&lockup).expect("lockup video");
+        assert!((v2.watched_ratio.unwrap() - 0.35).abs() < 1e-5);
     }
 
     #[test]
