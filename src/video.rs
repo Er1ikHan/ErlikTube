@@ -471,7 +471,6 @@ fn annex_b_into(sample: &[u8], nal_len: usize, out: &mut Vec<u8>) {
 }
 
 /// A sample's length-prefixed NAL units with start codes, as the decoder takes them.
-#[cfg(test)]
 fn annex_b(sample: &[u8], nal_len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(sample.len() + 16);
     annex_b_into(sample, nal_len, &mut out);
@@ -804,7 +803,7 @@ mod mf {
     use windows::Win32::Media::MediaFoundation::{
         IMFActivate, IMFMediaType, IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
         MFShutdown, MFStartup, MFTEnumEx, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER,
-        MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
         MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFVideoArea,
         MFVideoFormat_H264, MFVideoFormat_NV12, MFSTARTUP_LITE, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
         MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE,
@@ -1003,6 +1002,7 @@ mod mf {
             drop_before: Option<f64>,
             out: &mut Vec<(f64, Option<egui::ColorImage>)>,
         ) -> anyhow::Result<()> {
+            use windows::Win32::Media::MediaFoundation::MFT_MESSAGE_COMMAND_DRAIN;
             unsafe {
                 let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
             }
