@@ -66,13 +66,32 @@ pub fn audio_format(formats: &[Value], itag: u64) -> Option<&Value> {
 
 /// Find a requested audio language without mistaking a different language for it.
 /// IDs are YouTube language tags followed by a numeric rendition suffix, e.g. tr.4.
+/// Prefers an original track in `language`, then an official/human dub, and avoids
+/// forcing an English auto-dub over a non-English original video.
 fn audio_format_in_language<'a>(formats: &'a [Value], itag: u64, language: &str) -> Option<&'a Value> {
     let language = language.split('.').next().unwrap_or(language);
     let primary = language.split(['-', '_']).next().unwrap_or(language);
     let track_language = |f: &'a Value| f["audioTrack"]["id"].as_str().and_then(|id| id.split('.').next());
+    let matches_lang = |f: &'a Value, exact: bool| {
+        if exact {
+            track_language(f).is_some_and(|v| v.eq_ignore_ascii_case(language))
+        } else {
+            track_language(f).and_then(|v| v.split(['-', '_']).next()).is_some_and(|v| v.eq_ignore_ascii_case(primary))
+        }
+    };
+    let is_auto_dub = |f: &Value| {
+        f["xtags"].as_str().is_some_and(is_auto_dubbed_xtags)
+            || f["audioTrack"]["displayName"].as_str().is_some_and(|n| n.to_ascii_lowercase().contains("auto-dub"))
+    };
+    let allow_auto_dub = !primary.eq_ignore_ascii_case("en");
     let same = || formats.iter().filter(|f| f["itag"] == itag);
-    same().find(|f| track_language(f).is_some_and(|v| v.eq_ignore_ascii_case(language)))
-        .or_else(|| same().find(|f| track_language(f).and_then(|v| v.split(['-', '_']).next()).is_some_and(|v| v.eq_ignore_ascii_case(primary))))
+    let pick = |exact: bool| {
+        same()
+            .find(|f| matches_lang(f, exact) && (f["xtags"].as_str().is_some_and(is_original) || is_original_audio_track(f)))
+            .or_else(|| same().find(|f| matches_lang(f, exact) && !is_auto_dub(f)))
+            .or_else(|| allow_auto_dub.then(|| same().find(|f| matches_lang(f, exact))).flatten())
+    };
+    pick(true).or_else(|| pick(false))
 }
 
 /// A localized override is only needed when a distinct rendition exists. Otherwise
@@ -99,19 +118,26 @@ fn is_original(xtags: &str) -> bool {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(xtags.trim_end_matches('=')).is_ok_and(|b| b.windows(PAIR.len()).any(|w| w == PAIR))
 }
 
-fn is_dubbed_xtags(xtags: &str) -> bool {
+fn is_auto_dubbed_xtags(xtags: &str) -> bool {
     use base64::Engine;
-    if xtags.split(':').any(|part| {
-        let lower = part.to_ascii_lowercase();
-        lower == "acont=dubbed" || lower == "acont=dubbed-auto"
-    }) {
+    if xtags.split(':').any(|part| part.eq_ignore_ascii_case("acont=dubbed-auto")) {
         return true;
     }
-    const DUBBED: &[u8] = b"\x05acont\x12\x06dubbed";
     const DUBBED_AUTO: &[u8] = b"\x05acont\x12\x0bdubbed-auto";
     base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(xtags.trim_end_matches('='))
-        .is_ok_and(|b| b.windows(DUBBED.len()).any(|w| w == DUBBED) || b.windows(DUBBED_AUTO.len()).any(|w| w == DUBBED_AUTO))
+        .is_ok_and(|b| b.windows(DUBBED_AUTO.len()).any(|w| w == DUBBED_AUTO))
+}
+
+fn is_dubbed_xtags(xtags: &str) -> bool {
+    use base64::Engine;
+    if is_auto_dubbed_xtags(xtags) || xtags.split(':').any(|part| part.eq_ignore_ascii_case("acont=dubbed")) {
+        return true;
+    }
+    const DUBBED: &[u8] = b"\x05acont\x12\x06dubbed";
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(xtags.trim_end_matches('='))
+        .is_ok_and(|b| b.windows(DUBBED.len()).any(|w| w == DUBBED))
 }
 
 fn is_original_audio_track(f: &Value) -> bool {

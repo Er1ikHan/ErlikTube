@@ -1814,7 +1814,14 @@ impl Backend {
                 }
                 Req::Album { id, load } => Resp::Collection { load, c: ytm::album(api, &id).await?, more: false },
                 Req::Playlist { id, load, stream: false } => {
-                    let c = load_new_playlist(&self.new_playlists, &id, std::time::Duration::from_millis(500), || ytm::playlist(api, &id, me, None)).await?;
+                    let c = match load_new_playlist(&self.new_playlists, &id, std::time::Duration::from_millis(500), || ytm::playlist(api, &id, me, None)).await {
+                        Ok(c) if !c.tracks.is_empty() => c,
+                        Ok(c) => crate::ytweb::playlist_collection(api, &id).await.ok().filter(|yt| !yt.tracks.is_empty()).unwrap_or(c),
+                        Err(e) => match crate::ytweb::playlist_collection(api, &id).await {
+                            Ok(yt) => yt,
+                            Err(_) => return Err(e),
+                        },
+                    };
                     Resp::Collection { load, c, more: false }
                 }
                 Req::Playlist { id, load, stream: true } => self.stream_playlist(id, load, me).await?,
@@ -2881,10 +2888,9 @@ impl Backend {
 
     async fn start_playback(&self, listed: &str, song_of: Option<&Track>, carried: Option<Track>, generation: u64, at: std::time::Duration, report: bool, youtube: bool) -> anyhow::Result<()> {
         self.last_play_youtube.store(youtube, Ordering::Relaxed);
-        // Always play the video's original audio track instead of forcing a locale-based
-        // dub (api.locale().hl defaults to "en", which otherwise overrides non-English
-        // videos with YouTube's English auto-dub track).
-        let video_language: Option<&'static str> = None;
+        // In YouTube mode, prefer audio in the active locale (e.g. Turkish dubs on MrBeast
+        // and Turkish original audio on Turkish videos; falls back to original when unavailable).
+        let video_language = youtube.then_some(self.api.locale().hl);
         let t0 = std::time::Instant::now();
         // A music video plays as its song when one is found in time (or goes on as the
         // one it was). From here on, everything (prefetch, replay, history) goes by what
@@ -4221,7 +4227,17 @@ impl Backend {
     /// Send a playlist's first page right away, then each next page as it arrives
     /// (YouTube takes about half a second per page of 100). The last one is returned.
     async fn stream_playlist(&self, id: String, load: u64, me: bool) -> anyhow::Result<Resp> {
-        let (c, mut token, limit) = load_new_playlist(&self.new_playlists, &id, std::time::Duration::from_millis(500), || ytm::playlist_start(&self.api, &id, me, None)).await?;
+        let (c, mut token, limit) = match load_new_playlist(&self.new_playlists, &id, std::time::Duration::from_millis(500), || ytm::playlist_start(&self.api, &id, me, None)).await {
+            Ok((c, token, limit)) if !c.tracks.is_empty() => (c, token, limit),
+            Ok((c, token, limit)) => match crate::ytweb::playlist_collection(&self.api, &id).await {
+                Ok(yt) if !yt.tracks.is_empty() => return Ok(Resp::Collection { load, c: yt, more: false }),
+                _ => (c, token, limit),
+            },
+            Err(e) => match crate::ytweb::playlist_collection(&self.api, &id).await {
+                Ok(yt) => return Ok(Resp::Collection { load, c: yt, more: false }),
+                Err(_) => return Err(e),
+            },
+        };
         let mut have = c.tracks.len();
         let mut resp = Resp::Collection { load, c, more: token.is_some() && have < limit };
         while let Some(t) = token.take().filter(|_| have < limit) {

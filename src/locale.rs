@@ -25,6 +25,25 @@ impl Locale {
             gl: gl.and_then(country).map_or(ENGLISH.gl, |c| c.0),
         }
     }
+
+    /// From saved codes, defaulting unset values to the active UI/system locale
+    /// (e.g. `tr-TR` -> `hl: "tr", gl: "TR"`) before falling back to `ENGLISH`.
+    pub fn from_codes_or_ui(hl: Option<&str>, gl: Option<&str>, ui_locale: &str) -> Self {
+        let mut parts = ui_locale.split(['-', '_']);
+        let ui_lang = parts.next().unwrap_or("");
+        let ui_region = parts.next().unwrap_or("");
+        let resolved_hl = hl
+            .and_then(language)
+            .or_else(|| language(ui_locale))
+            .or_else(|| LANGUAGES.iter().find(|l| l.0.eq_ignore_ascii_case(ui_locale)))
+            .or_else(|| LANGUAGES.iter().find(|l| l.0.eq_ignore_ascii_case(ui_lang)))
+            .map_or(ENGLISH.hl, |l| l.0);
+        let resolved_gl = gl
+            .and_then(country)
+            .or_else(|| COUNTRIES.iter().find(|c| c.0.eq_ignore_ascii_case(ui_region)))
+            .map_or(ENGLISH.gl, |c| c.0);
+        Self { hl: resolved_hl, gl: resolved_gl }
+    }
 }
 
 /// How a language is listed: its localized name, then its own when that differs.

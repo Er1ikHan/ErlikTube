@@ -398,15 +398,102 @@ pub async fn playlist_videos(api: &Api, browse_id: &str, continuation: Option<&s
     Ok(parse_feed(&v))
 }
 
+pub async fn playlist_collection(api: &Api, playlist_id: &str) -> anyhow::Result<crate::backend::Collection> {
+    let clean_id = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
+    let normalized = if playlist_id.starts_with("VL") || playlist_id.starts_with("FE") {
+        playlist_id.to_owned()
+    } else {
+        format!("VL{playlist_id}")
+    };
+    let v = post(api, "browse", json!({ "browseId": normalized }), true).await?;
+    let mut page = parse_feed(&v);
+    let mut tracks: Vec<Track> = page.videos.iter().map(YtVideo::into_track).collect();
+    // Follow up to 3 continuation pages so large playlists load more than the first page.
+    for _ in 0..3 {
+        let Some(cont) = page.continuation.take() else { break };
+        let Ok(next_v) = post(api, "browse", json!({ "continuation": cont }), true).await else { break };
+        page = parse_feed(&next_v);
+        if page.videos.is_empty() {
+            break;
+        }
+        for vid in &page.videos {
+            if !tracks.iter().any(|t| t.id == vid.id) {
+                tracks.push(vid.into_track());
+            }
+        }
+    }
+    let meta = &v["metadata"]["playlistMetadataRenderer"];
+    let hdr = &v["header"]["playlistHeaderRenderer"];
+    let page_hdr = &v["header"]["pageHeaderRenderer"];
+    let title = meta["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| non_empty_text(&hdr["title"]))
+        .or_else(|| page_hdr["pageTitle"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+        .unwrap_or_else(|| clean_id.to_owned());
+    let subtitle = non_empty_text(&hdr["ownerText"]).unwrap_or_default();
+    let description = meta["description"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| non_empty_text(&hdr["descriptionText"]));
+    let mut thumbs = thumbs_of(&hdr["playlistHeaderBanner"]["heroPlaylistThumbnailRenderer"]["thumbnail"]);
+    if thumbs.is_empty() {
+        thumbs = tracks.first().map(|t| t.thumbs.clone()).unwrap_or_default();
+    }
+    let count = hdr["numVideosText"]
+        .as_object()
+        .and_then(|_| non_empty_text(&hdr["numVideosText"]))
+        .and_then(|s| s.chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse::<u64>().ok())
+        .or_else(|| Some(tracks.len() as u64));
+    let set_ids = vec![None; tracks.len()];
+    Ok(crate::backend::Collection {
+        id: clean_id.to_owned(),
+        is_album: false,
+        save_id: None,
+        mix: None,
+        title,
+        subtitle,
+        artists: Vec::new(),
+        description,
+        thumbs,
+        tracks,
+        album_credit_videos: Vec::new(),
+        set_ids,
+        count,
+        owned: false,
+        sorts: Vec::new(),
+    })
+}
+
 pub async fn user_playlists(api: &Api) -> anyhow::Result<Vec<YtPlaylistItem>> {
     anyhow::ensure!(api.account().is_some(), crate::tr!("yt-err-playlists-sign-in"));
-    let v = post(api, "browse", json!({ "browseId": "FEplaylist_aggregation" }), true).await?;
     let mut playlists = Vec::new();
     let mut seen = HashSet::new();
-    collect_playlists(&v, &mut playlists, &mut seen);
+    let mut last_err = None;
+    for browse_id in ["FEplaylist_aggregation", "FElibrary"] {
+        match post(api, "browse", json!({ "browseId": browse_id }), true).await {
+            Ok(v) => {
+                collect_playlists(&v, &mut playlists, &mut seen);
+                if !playlists.is_empty() {
+                    return Ok(playlists);
+                }
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    // Final fallback: YouTube's sidebar guide lists the user's created/saved playlists.
+    match post(api, "guide", json!({}), true).await {
+        Ok(v) => collect_playlists(&v, &mut playlists, &mut seen),
+        Err(e) => last_err = Some(e),
+    }
     if playlists.is_empty() {
-        let fallback = post(api, "browse", json!({ "browseId": "FElibrary" }), true).await?;
-        collect_playlists(&fallback, &mut playlists, &mut seen);
+        if let Some(e) = last_err {
+            return Err(e);
+        }
     }
     Ok(playlists)
 }
@@ -1353,7 +1440,7 @@ fn parse_feed(v: &Value) -> YtFeedPage {
 fn collect_playlists(v: &Value, out: &mut Vec<YtPlaylistItem>, seen: &mut HashSet<String>) {
     match v {
         Value::Object(map) => {
-            for key in ["playlistRenderer", "gridPlaylistRenderer"] {
+            for key in ["playlistRenderer", "gridPlaylistRenderer", "compactPlaylistRenderer"] {
                 if let Some(p) = map.get(key) {
                     if let Some(pl) = playlist_from_renderer(p) {
                         if seen.insert(pl.id.clone()) {
@@ -1363,23 +1450,64 @@ fn collect_playlists(v: &Value, out: &mut Vec<YtPlaylistItem>, seen: &mut HashSe
                 }
             }
             if let Some(l) = map.get("lockupViewModel") {
-                if l["contentType"].as_str() == Some("LOCKUP_CONTENT_TYPE_PLAYLIST") {
-                    if let Some(id) = l["contentId"].as_str().filter(|s| !s.is_empty()) {
+                let ctype = l["contentType"].as_str().unwrap_or_default();
+                let browse_pl = l["rendererContext"]["commandContext"]["onTap"]["innertubeCommand"]["browseEndpoint"]["browseId"]
+                    .as_str()
+                    .and_then(|b| b.strip_prefix("VL"))
+                    .filter(|s| !s.is_empty());
+                let is_pl = matches!(ctype, "LOCKUP_CONTENT_TYPE_PLAYLIST" | "LOCKUP_CONTENT_TYPE_PODCAST") || browse_pl.is_some();
+                if is_pl {
+                    let id = l["contentId"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or(browse_pl);
+                    if let Some(id) = id {
+                        let clean_id = id.strip_prefix("VL").unwrap_or(id);
                         let meta = &l["metadata"]["lockupMetadataViewModel"];
-                        let title = non_empty_text(&meta["title"]).unwrap_or_else(|| id.to_owned());
+                        let title = non_empty_text(&meta["title"]).unwrap_or_else(|| clean_id.to_owned());
                         let thumb = thumbs_of(&l["contentImage"]["collectionThumbnailViewModel"]["primaryThumbnail"]["thumbnailViewModel"]["image"])
                             .into_iter()
                             .last()
+                            .or_else(|| thumbs_of(&l["contentImage"]["thumbnailViewModel"]["image"]).into_iter().last())
                             .map(|t| t.url);
-                        if seen.insert(id.to_owned()) {
+                        let count = l["contentImage"]["collectionThumbnailViewModel"]["primaryThumbnail"]["thumbnailViewModel"]["overlays"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .find_map(|o| {
+                                o["thumbnailOverlayBadgeViewModel"]["thumbnailBadges"]
+                                    .as_array()? 
+                                    .iter()
+                                    .find_map(|b| b["thumbnailBadgeViewModel"]["text"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+                            });
+                        if seen.insert(clean_id.to_owned()) {
                             out.push(YtPlaylistItem {
-                                id: id.to_owned(),
+                                id: clean_id.to_owned(),
                                 title,
                                 channel: None,
                                 thumb,
-                                count: None,
+                                count,
                             });
                         }
+                    }
+                }
+            }
+            if let Some(g) = map.get("guideEntryRenderer") {
+                if let Some(pl_id) = g["navigationEndpoint"]["browseEndpoint"]["browseId"]
+                    .as_str()
+                    .and_then(|b| b.strip_prefix("VL"))
+                    .filter(|id| !id.is_empty() && !matches!(*id, "WL" | "LL"))
+                {
+                    let title = non_empty_text(&g["formattedTitle"]).unwrap_or_else(|| pl_id.to_owned());
+                    if seen.insert(pl_id.to_owned()) {
+                        out.push(YtPlaylistItem {
+                            id: pl_id.to_owned(),
+                            title,
+                            channel: None,
+                            thumb: None,
+                            count: None,
+                        });
                     }
                 }
             }

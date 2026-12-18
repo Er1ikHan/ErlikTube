@@ -3129,11 +3129,27 @@ pub(super) fn floating_miniplayer(app: &mut App, ctx: &egui::Context, _now: f64)
     let pos_secs = app.current_at().as_secs_f32();
     let total_secs = app.audio.status.duration().map(|d| d.as_secs_f32()).or_else(|| track.duration.map(|d| d as f32)).unwrap_or(0.0);
 
+    let screen = ctx.content_rect();
+    let card_w = 336.0;
+    let q = theme::anim_bool(ctx, "queue-drawer", app.queue_open && !app.np_open, 0.25).min(1.0);
+    let queue_offset = if q > 0.01 {
+        if let Some(r) = app.queue_float {
+            (screen.right() - r.left()).max(0.0)
+        } else {
+            let side_w = if super::shell::is_rail(app) { super::shell::rail_w(app) } else { super::shell::sidebar_w(app, ctx) };
+            let room = (screen.width() - side_w - super::shell::QUEUE_PAGE_MIN).max(super::shell::QUEUE_W.0);
+            super::shell::queue_w(app, room) * q
+        }
+    } else {
+        0.0
+    };
+    let max_shift = (screen.width() - card_w - 36.0).max(0.0);
+    let right_offset = 18.0 + queue_offset.min(max_shift);
+
     egui::Area::new(egui::Id::unique("yt-floating-miniplayer"))
         .order(egui::Order::Middle)
-        .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-18.0, -18.0))
+        .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-right_offset, -18.0))
         .show(ctx, |ui| {
-            let card_w = 336.0;
             let stage_h = 189.0;
             egui::Frame::new()
                 .fill(Color32::from_rgb(20, 20, 24))

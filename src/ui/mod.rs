@@ -1183,7 +1183,8 @@ impl App {
     /// Keep the audio thread's spectrum work tied to the one surface that shows it: now
     /// playing's visualizer. The playing row's bars are drawn without it.
     fn sync_spectrum(&mut self) {
-        let running = !self.window_hidden
+        let running = self.app_mode == AppMode::Music
+            && !self.window_hidden
             && !self.mini.busy()
             && self.playing()
             && self.np_open
@@ -1241,30 +1242,12 @@ impl App {
         crate::listenbrainz::init(backend.data_dir());
         let restricted_mode = get("restricted_mode").is_some_and(|v| v == "1");
         backend.set_hide_explicit(hide_explicit, restricted_mode);
-        let locale = crate::locale::Locale::from_codes(get("content_language").as_deref(), get("content_country").as_deref());
+        let locale = crate::locale::Locale::from_codes_or_ui(get("content_language").as_deref(), get("content_country").as_deref(), &crate::i18n::current());
         backend.set_locale(locale);
         let show_podcasts = get("podcasts").is_some_and(|v| v == "1");
         let show_comments = get("comments").is_some_and(|v| v == "1");
         let home_videos = get("home_videos").is_some_and(|v| v == "1");
         crate::ytm::set_podcasts(show_podcasts);
-        // Load 1, which Home waits for (`home_load`).
-        backend.request_load(Req::Home(None, home_videos), 1);
-        let start_choice = start_choice(&get("start_page").unwrap_or_default());
-        let start = start_page(&start_choice, logged_in, show_podcasts);
-        // Opening on the Library asks for it below, as visiting the page does.
-        let start_asks_library = matches!(start, Page::Library(LibTab::Playlists | LibTab::Albums | LibTab::Artists | LibTab::Podcasts));
-        if logged_in {
-            if !start_asks_library {
-                backend.request(Req::Library);
-            }
-            backend.request(Req::Account);
-            backend.warm_signed_in();
-        }
-        let transfer_handle = {
-            let b = backend.clone();
-            crate::transfer::Transfer::new(backend.data_dir(), Arc::new(move || b.wake()))
-        };
-        let hotkeys = hotkeys::State::new(backend.data_dir());
         let initial_mode = if std::env::var_os("YTM_SMOKE").is_some()
             || std::env::var_os("YTM_SEARCH").is_some()
             || std::env::var_os("YTM_PAGE").is_some()
@@ -1275,6 +1258,26 @@ impl App {
         } else {
             AppMode::YouTube
         };
+        let start_choice = start_choice(&get("start_page").unwrap_or_default());
+        let start = start_page(&start_choice, logged_in, show_podcasts);
+        // Opening on the Library asks for it below, as visiting the page does.
+        let start_asks_library = matches!(start, Page::Library(LibTab::Playlists | LibTab::Albums | LibTab::Artists | LibTab::Podcasts));
+        if initial_mode == AppMode::Music {
+            // Load 1, which Home waits for (`home_load`).
+            backend.request_load(Req::Home(None, home_videos), 1);
+        }
+        if logged_in {
+            if initial_mode == AppMode::Music && !start_asks_library {
+                backend.request(Req::Library);
+            }
+            backend.request(Req::Account);
+            backend.warm_signed_in();
+        }
+        let transfer_handle = {
+            let b = backend.clone();
+            crate::transfer::Transfer::new(backend.data_dir(), Arc::new(move || b.wake()))
+        };
+        let hotkeys = hotkeys::State::new(backend.data_dir());
         let mut app = Self {
             backend,
             audio,
@@ -1335,7 +1338,7 @@ impl App {
             offline: false,
             loads: 1,
             page_load: 0,
-            home_load: 1,
+            home_load: if initial_mode == AppMode::Music { 1 } else { 0 },
             online_check: None,
             online_wait: ONLINE_WAIT_FIRST,
             search_text: String::new(),
@@ -1345,7 +1348,7 @@ impl App {
             forgets_pending: 0,
             suggest_due: None,
             home: None,
-            home_loading: true,
+            home_loading: initial_mode == AppMode::Music,
             explore: None,
             mood: None,
             search: None,
@@ -1661,8 +1664,10 @@ impl App {
         app.queue.hide_explicit = hide_explicit;
         app.find.hide_explicit = hide_explicit;
         app.find.sorts = get("list_sorts").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
-        app.request_liked(false);
-        app.load_kept_downloaded();
+        if app.app_mode == AppMode::Music {
+            app.request_liked(false);
+            app.load_kept_downloaded();
+        }
         if app.app_mode == AppMode::YouTube {
             if let Some(m) = &mut app.media {
                 m.set_enabled(false);
@@ -1789,7 +1794,7 @@ impl App {
         // The saved repeat goes out now, not on the first frame: a widget can ask as soon
         // as the name appears.
         if let Some(m) = &mut app.media {
-            m.set_enabled(app.media_controls);
+            m.set_enabled(app.media_controls && app.app_mode == AppMode::Music);
             m.sync_modes(app.queue.shuffled(), app.queue.repeat);
         }
         app
@@ -1841,6 +1846,11 @@ impl App {
         self.suggest_round += 1;
         match mode {
             AppMode::YouTube => {
+                self.cover_clip = None;
+                if self.spectrum_running {
+                    self.audio.set_spectrum(false);
+                    self.spectrum_running = false;
+                }
                 if let Some(m) = &mut self.media {
                     m.set_enabled(false);
                 }
@@ -1856,6 +1866,15 @@ impl App {
                     && let Some(t) = self.playing_track().cloned()
                 {
                     self.show_in_media(&t);
+                }
+                if self.logged_in && self.library.is_none() {
+                    self.backend.request(Req::Library);
+                }
+                if self.liked.is_empty() {
+                    self.request_liked(false);
+                }
+                if self.all_downloaded.is_empty() {
+                    self.load_kept_downloaded();
                 }
                 if matches!(self.page, Page::YtHome | Page::YtSubscriptions | Page::YtLibrary(_) | Page::YtSearch(_) | Page::YtChannel(_) | Page::YtWatch(_) | Page::YtShorts(_)) {
                     self.go(Page::Home);
@@ -2530,7 +2549,7 @@ impl eframe::App for App {
         if tray_interacting && self.focus_mini_active {
             self.focus_mini_interacted = true;
         }
-        if refocused && self.ratings.refresh_if_stale(now) {
+        if self.app_mode == AppMode::Music && refocused && self.ratings.refresh_if_stale(now) {
             // Refresh Liked Music too. Its entries stand in for individual rating reads.
             self.request_liked(false);
         }
@@ -2586,7 +2605,9 @@ impl eframe::App for App {
         if let Some(a) = &mut self.awake {
             a.set(crate::awake::Keep::of(playing, video, self.keep_screen_on));
         }
-        self.request_lyric_extras();
+        if self.app_mode == AppMode::Music {
+            self.request_lyric_extras();
+        }
         // Upload: files from the picker, or dropped onto the window.
         let mut files = self.picked_uploads.lock().unwrap().take().unwrap_or_default();
         files.extend(ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>()));
@@ -2676,7 +2697,9 @@ impl eframe::App for App {
         self.window_hidden = self.in_tray || ctx.input(|i| i.viewport().minimized == Some(true));
         self.trim_hidden(ctx);
         comments::sweep_gifs();
-        self.ask_lyrics(ctx);
+        if self.app_mode == AppMode::Music {
+            self.ask_lyrics(ctx);
+        }
         self.sync_spectrum();
         // Nothing takes a video's frames now, while its decoder would go on working in bursts.
         if self.window_hidden || self.mini.busy() {
@@ -2691,9 +2714,11 @@ impl eframe::App for App {
         self.sync_remote(ctx);
         self.sync_tempo();
         self.sync_discord(ctx);
-        self.sync_song_notification(ctx);
-        self.sync_scrobbles();
-        self.sync_server_queue(refocused, now);
+        if self.app_mode == AppMode::Music {
+            self.sync_song_notification(ctx);
+            self.sync_scrobbles();
+            self.sync_server_queue(refocused, now);
+        }
         self.tick_updates(ctx, now);
         let np = widgets::NowPlaying {
             song: self.playing_song(),
