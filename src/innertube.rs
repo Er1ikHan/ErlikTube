@@ -48,11 +48,20 @@ pub fn loudness(resp: &Value, format: &Value) -> Option<f32> {
 }
 
 /// The audio format with `itag`, in the video's own language. A video with dubbed audio
-/// lists each itag once for every language, the dubs first (Arabic leads, alphabetically).
-/// The original track says so in its `xtags`; failing that, the default one.
+/// lists each itag once for every language, the dubs first (Arabic leads, alphabetically),
+/// and YouTube marks the English auto-dub as `audioIsDefault: true` when the player
+/// context uses `hl=en`. Prefer the explicit original track (`xtags`, `audioTrack.id`
+/// ending in `.4`, or `"original"` in `displayName`), then any non-dubbed track, before
+/// falling back to `audioIsDefault` or the first matching format.
 pub fn audio_format(formats: &[Value], itag: u64) -> Option<&Value> {
     let same = || formats.iter().filter(move |f| f["itag"] == itag);
-    same().find(|f| f["xtags"].as_str().is_some_and(is_original)).or_else(|| same().find(|f| f["audioTrack"]["audioIsDefault"] == true)).or_else(|| same().next())
+    same()
+        .find(|f| f["xtags"].as_str().is_some_and(is_original))
+        .or_else(|| same().find(|f| !is_dubbed_format(f) && is_original_audio_track(f)))
+        .or_else(|| same().find(|f| !is_dubbed_format(f) && f["audioTrack"]["audioIsDefault"] == true))
+        .or_else(|| same().find(|f| !is_dubbed_format(f)))
+        .or_else(|| same().find(|f| f["audioTrack"]["audioIsDefault"] == true))
+        .or_else(|| same().next())
 }
 
 /// Find a requested audio language without mistaking a different language for it.
@@ -77,13 +86,57 @@ fn has_alternate_audio_language(resp: &Value, language: &str, itags: &[u64]) -> 
     })
 }
 
-/// `xtags` (URL-safe base64 of a protobuf of key/value pairs) holds `acont=original` for a
-/// video's original audio track, where a dub has `acont=dubbed` or `acont=dubbed-auto`.
+/// `xtags` holds `acont=original` for a video's original audio track (either as a
+/// URL-safe base64 protobuf of key/value pairs, or as plain `:`-separated `key=value`
+/// pairs), whereas a dub has `acont=dubbed` or `acont=dubbed-auto`.
 fn is_original(xtags: &str) -> bool {
     use base64::Engine;
+    if xtags.split(':').any(|part| part.eq_ignore_ascii_case("acont=original")) {
+        return true;
+    }
     // The pair's key and value, each after its field tag and length.
     const PAIR: &[u8] = b"\x05acont\x12\x08original";
     base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(xtags.trim_end_matches('=')).is_ok_and(|b| b.windows(PAIR.len()).any(|w| w == PAIR))
+}
+
+fn is_dubbed_xtags(xtags: &str) -> bool {
+    use base64::Engine;
+    if xtags.split(':').any(|part| {
+        let lower = part.to_ascii_lowercase();
+        lower == "acont=dubbed" || lower == "acont=dubbed-auto"
+    }) {
+        return true;
+    }
+    const DUBBED: &[u8] = b"\x05acont\x12\x06dubbed";
+    const DUBBED_AUTO: &[u8] = b"\x05acont\x12\x0bdubbed-auto";
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(xtags.trim_end_matches('='))
+        .is_ok_and(|b| b.windows(DUBBED.len()).any(|w| w == DUBBED) || b.windows(DUBBED_AUTO.len()).any(|w| w == DUBBED_AUTO))
+}
+
+fn is_original_audio_track(f: &Value) -> bool {
+    let track = &f["audioTrack"];
+    if track["id"].as_str().and_then(|id| id.rsplit_once('.')).is_some_and(|(_, kind)| kind == "4") {
+        return true;
+    }
+    track["displayName"].as_str().is_some_and(|name| {
+        let lower = name.to_ascii_lowercase();
+        lower.contains("original") || lower.contains("orijinal")
+    })
+}
+
+fn is_dubbed_format(f: &Value) -> bool {
+    if f["xtags"].as_str().is_some_and(is_dubbed_xtags) {
+        return true;
+    }
+    let track = &f["audioTrack"];
+    if track["id"].as_str().and_then(|id| id.rsplit_once('.')).is_some_and(|(_, kind)| kind == "3") {
+        return true;
+    }
+    track["displayName"].as_str().is_some_and(|name| {
+        let lower = name.to_ascii_lowercase();
+        lower.contains("dubbed") || lower.contains("dublaj")
+    })
 }
 
 /// The Android VR client's queue for an album's playlist (`OLAK5uy_…`). Unlike the web
@@ -552,6 +605,18 @@ mod tests {
         // Without xtags, the default track.
         let untagged = [f(140, None, "ar.3", false), f(140, None, "en.4", true)];
         assert_eq!(audio_format(&untagged, 140).unwrap()["url"], "https://a/140/en.4");
+        // Plain-text xtags and English auto-dub marked default (hl=en) still pick the Turkish original.
+        let plain_xtags = [
+            f(251, Some("acont=dubbed-auto:lang=en"), "en-US.3", true),
+            f(251, Some("acont=original:lang=tr"), "tr.4", false),
+        ];
+        assert_eq!(audio_format(&plain_xtags, 251).unwrap()["url"], "https://a/251/tr.4");
+        // Untagged Turkish original (.4) beats English auto-dub (.3) even when English is audioIsDefault=true.
+        let auto_dub_default = [
+            json!({"itag": 140, "url": "https://a/140/en-US.3", "audioTrack": {"id": "en-US.3", "displayName": "English (US) auto-dubbed", "audioIsDefault": true}}),
+            json!({"itag": 140, "url": "https://a/140/tr.4", "audioTrack": {"id": "tr.4", "displayName": "Turkish original", "audioIsDefault": false}}),
+        ];
+        assert_eq!(audio_format(&auto_dub_default, 140).unwrap()["url"], "https://a/140/tr.4");
         // A song with one track: its only format, as before.
         let song = [json!({"itag": 140, "url": "https://a/140"})];
         assert_eq!(audio_format(&song, 140).unwrap()["url"], "https://a/140");

@@ -2881,7 +2881,10 @@ impl Backend {
 
     async fn start_playback(&self, listed: &str, song_of: Option<&Track>, carried: Option<Track>, generation: u64, at: std::time::Duration, report: bool, youtube: bool) -> anyhow::Result<()> {
         self.last_play_youtube.store(youtube, Ordering::Relaxed);
-        let video_language = youtube.then_some(self.api.locale().hl);
+        // Always play the video's original audio track instead of forcing a locale-based
+        // dub (api.locale().hl defaults to "en", which otherwise overrides non-English
+        // videos with YouTube's English auto-dub track).
+        let video_language: Option<&'static str> = None;
         let t0 = std::time::Instant::now();
         // A music video plays as its song when one is found in time (or goes on as the
         // one it was). From here on, everything (prefetch, replay, history) goes by what
@@ -2940,8 +2943,8 @@ impl Backend {
             (r, st) => r.or(st),
         };
         // A buffer prepared for music may contain the original track rather than
-        // this video's requested dub. Resolve it anew in video mode.
-        let ready = if youtube {
+        // a specifically requested dub. Resolve it anew only when a dub was requested.
+        let ready = if video_language.is_some() {
             if let Some(s) = ready { self.cancel_if_not_current(&s); }
             None
         } else { ready };

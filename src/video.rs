@@ -18,8 +18,8 @@ use openh264::formats::YUVSource;
 use crate::audio::AudioStatus;
 use crate::innertube::VideoStream;
 
-/// Frames kept ready: a full second at 30fps (half a second at 60fps) so jitter never stalls playback.
-const READY: usize = 30;
+/// Frames kept ready: 1.2s at 30fps (0.6s at 60fps) so high-bitrate gaming scenes never starve playback.
+const READY: usize = 36;
 /// Decoded this far behind the clock, a frame isn't worth converting: it would never show.
 const LATE: f64 = 0.10;
 /// The clock this far before what's waiting to show is a seek back.
@@ -86,15 +86,14 @@ struct Colors {
     bt601: bool,
 }
 
-/// [`Colors`] as sums, in 65536ths: light from `y` less `black`, red from v, green from both,
-/// blue from u.
+/// [`Colors`] as L1-cache-resident lookup tables in 65536ths: avoids per-pixel multiplies
+/// during 60fps 1080p/1440p/4K NV12/YUV -> RGBA conversion.
 struct ToRgb {
-    black: i32,
-    y: i32,
-    rv: i32,
-    gu: i32,
-    gv: i32,
-    bu: i32,
+    y_lut: [i32; 256],
+    rv_lut: [i32; 256],
+    gu_lut: [i32; 256],
+    gv_lut: [i32; 256],
+    bu_lut: [i32; 256],
 }
 
 impl Colors {
@@ -102,22 +101,49 @@ impl Colors {
         let (kr, kb) = if self.bt601 { (0.299, 0.114) } else { (0.2126, 0.0722) };
         let kg = 1.0 - kr - kb;
         // TV range spreads 16..=235 (and colour's ±112) out over all of 0..=255.
-        let (black, y, c) = if self.full_range { (0, 1.0, 1.0) } else { (16, 255.0 / 219.0, 255.0 / 224.0) };
+        let (black, y_scale, c_scale) = if self.full_range { (0, 1.0, 1.0) } else { (16, 255.0 / 219.0, 255.0 / 224.0) };
         let f = |x: f64| (x * 65536.0).round() as i32;
-        ToRgb { black, y: f(y), rv: f(2.0 * (1.0 - kr) * c), gu: f(2.0 * (1.0 - kb) * kb / kg * c), gv: f(2.0 * (1.0 - kr) * kr / kg * c), bu: f(2.0 * (1.0 - kb) * c) }
+        let (y_k, rv_k, gu_k, gv_k, bu_k) = (
+            f(y_scale),
+            f(2.0 * (1.0 - kr) * c_scale),
+            f(2.0 * (1.0 - kb) * kb / kg * c_scale),
+            f(2.0 * (1.0 - kr) * kr / kg * c_scale),
+            f(2.0 * (1.0 - kb) * c_scale),
+        );
+        let mut y_lut = [0i32; 256];
+        let mut rv_lut = [0i32; 256];
+        let mut gu_lut = [0i32; 256];
+        let mut gv_lut = [0i32; 256];
+        let mut bu_lut = [0i32; 256];
+        for i in 0..256 {
+            let v = i as i32;
+            y_lut[i] = (v - black) * y_k + 32768;
+            let c = v - 128;
+            rv_lut[i] = rv_k * c;
+            gu_lut[i] = gu_k * c;
+            gv_lut[i] = gv_k * c;
+            bu_lut[i] = bu_k * c;
+        }
+        ToRgb { y_lut, rv_lut, gu_lut, gv_lut, bu_lut }
     }
 }
 
 impl ToRgb {
-    #[inline]
-    fn rgb(&self, y: i32, u: u8, v: u8) -> egui::Color32 {
-        let (u, v) = (u as i32 - 128, v as i32 - 128);
-        self.rgb_with_chroma(y, self.rv * v, self.gu * u + self.gv * v, self.bu * u)
+    #[inline(always)]
+    fn chroma(&self, u: u8, v: u8) -> (i32, i32, i32) {
+        let (ui, vi) = (u as usize, v as usize);
+        (self.rv_lut[vi], self.gu_lut[ui] + self.gv_lut[vi], self.bu_lut[ui])
     }
 
-    #[inline]
-    fn rgb_with_chroma(&self, y: i32, rv: i32, guv: i32, bu: i32) -> egui::Color32 {
-        let l = (y - self.black) * self.y + 32768;
+    #[inline(always)]
+    fn rgb(&self, y: u8, u: u8, v: u8) -> egui::Color32 {
+        let (rv, guv, bu) = self.chroma(u, v);
+        self.rgb_with_chroma(y, rv, guv, bu)
+    }
+
+    #[inline(always)]
+    fn rgb_with_chroma(&self, y: u8, rv: i32, guv: i32, bu: i32) -> egui::Color32 {
+        let l = self.y_lut[y as usize];
         let c = |x: i32| (x >> 16).clamp(0, 255) as u8;
         egui::Color32::from_rgb(c(l + rv), c(l - guv), c(l + bu))
     }
@@ -429,9 +455,10 @@ fn parse_moof(moof: &[u8], moof_at: usize, track: &Track, out: &mut Vec<Sample>)
     Some(())
 }
 
-/// A sample's length-prefixed NAL units with start codes, as the decoder takes them.
-fn annex_b(sample: &[u8], nal_len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(sample.len() + 16);
+/// A sample's length-prefixed NAL units with start codes, written into a reusable buffer.
+fn annex_b_into(sample: &[u8], nal_len: usize, out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(sample.len() + 16);
     let mut i = 0;
     while i + nal_len <= sample.len() {
         let len = sample[i..i + nal_len].iter().fold(0usize, |n, b| n << 8 | *b as usize);
@@ -441,6 +468,13 @@ fn annex_b(sample: &[u8], nal_len: usize) -> Vec<u8> {
         out.extend_from_slice(nal);
         i += len;
     }
+}
+
+/// A sample's length-prefixed NAL units with start codes, as the decoder takes them.
+#[cfg(test)]
+fn annex_b(sample: &[u8], nal_len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(sample.len() + 16);
+    annex_b_into(sample, nal_len, &mut out);
     out
 }
 
@@ -647,20 +681,24 @@ fn to_image(yuv: &openh264::decoder::DecodedYUV, colors: Colors) -> egui::ColorI
         let ur = &u[crow * us..crow * us + w.div_ceil(2)];
         let vr = &v[crow * vs..crow * vs + w.div_ceil(2)];
         let (out0, out1) = spare[row * w..(row + 2) * w].split_at_mut(w);
-        for cx in 0..pairs {
-            let x = cx * 2;
-            let (u_val, v_val) = (ur[cx] as i32 - 128, vr[cx] as i32 - 128);
-            let (rv, guv, bu) = (m.rv * v_val, m.gu * u_val + m.gv * v_val, m.bu * u_val);
-            out0[x].write(m.rgb_with_chroma(yr0[x] as i32, rv, guv, bu));
-            out0[x + 1].write(m.rgb_with_chroma(yr0[x + 1] as i32, rv, guv, bu));
-            out1[x].write(m.rgb_with_chroma(yr1[x] as i32, rv, guv, bu));
-            out1[x + 1].write(m.rgb_with_chroma(yr1[x + 1] as i32, rv, guv, bu));
+        for ((((&u_val, &v_val), y0p), y1p), (o0p, o1p)) in ur[..pairs]
+            .iter()
+            .zip(&vr[..pairs])
+            .zip(yr0.chunks_exact(2))
+            .zip(yr1.chunks_exact(2))
+            .zip(out0.chunks_exact_mut(2).zip(out1.chunks_exact_mut(2)))
+        {
+            let (rv, guv, bu) = m.chroma(u_val, v_val);
+            o0p[0].write(m.rgb_with_chroma(y0p[0], rv, guv, bu));
+            o0p[1].write(m.rgb_with_chroma(y0p[1], rv, guv, bu));
+            o1p[0].write(m.rgb_with_chroma(y1p[0], rv, guv, bu));
+            o1p[1].write(m.rgb_with_chroma(y1p[1], rv, guv, bu));
         }
         if w & 1 != 0 {
             let x = w - 1;
             let cx = x >> 1;
-            out0[x].write(m.rgb(yr0[x] as i32, ur[cx], vr[cx]));
-            out1[x].write(m.rgb(yr1[x] as i32, ur[cx], vr[cx]));
+            out0[x].write(m.rgb(yr0[x], ur[cx], vr[cx]));
+            out1[x].write(m.rgb(yr1[x], ur[cx], vr[cx]));
         }
         row += 2;
     }
@@ -671,7 +709,7 @@ fn to_image(yuv: &openh264::decoder::DecodedYUV, colors: Colors) -> egui::ColorI
         let vr = &v[crow * vs..crow * vs + w.div_ceil(2)];
         let out = &mut spare[row * w..(row + 1) * w];
         for x in 0..w {
-            out[x].write(m.rgb(yr[x] as i32, ur[x >> 1], vr[x >> 1]));
+            out[x].write(m.rgb(yr[x], ur[x >> 1], vr[x >> 1]));
         }
     }
     // SAFETY: every element in `0..total` was written above.
@@ -707,22 +745,24 @@ fn nv12_to_image(buf: &[u8], stride: usize, coded_h: usize, w: usize, h: usize, 
         let yr1 = &buf[y1_off..y1_off + w];
         let uv_row = &buf[uv_off..uv_off + uv_need];
         let (out0, out1) = spare[row * w..(row + 2) * w].split_at_mut(w);
-        for cx in 0..pairs {
-            let x = cx * 2;
-            let (u_val, v_val) = (uv_row[x] as i32 - 128, uv_row[x + 1] as i32 - 128);
-            let (rv, guv, bu) = (m.rv * v_val, m.gu * u_val + m.gv * v_val, m.bu * u_val);
-            out0[x].write(m.rgb_with_chroma(yr0[x] as i32, rv, guv, bu));
-            out0[x + 1].write(m.rgb_with_chroma(yr0[x + 1] as i32, rv, guv, bu));
-            out1[x].write(m.rgb_with_chroma(yr1[x] as i32, rv, guv, bu));
-            out1[x + 1].write(m.rgb_with_chroma(yr1[x + 1] as i32, rv, guv, bu));
+        for (((uv, y0p), y1p), (o0p, o1p)) in uv_row
+            .chunks_exact(2)
+            .zip(yr0.chunks_exact(2))
+            .zip(yr1.chunks_exact(2))
+            .zip(out0.chunks_exact_mut(2).zip(out1.chunks_exact_mut(2)))
+        {
+            let (rv, guv, bu) = m.chroma(uv[0], uv[1]);
+            o0p[0].write(m.rgb_with_chroma(y0p[0], rv, guv, bu));
+            o0p[1].write(m.rgb_with_chroma(y0p[1], rv, guv, bu));
+            o1p[0].write(m.rgb_with_chroma(y1p[0], rv, guv, bu));
+            o1p[1].write(m.rgb_with_chroma(y1p[1], rv, guv, bu));
         }
         if w & 1 != 0 {
             let x = w - 1;
             if uv_off + x + 1 < buf.len() {
-                let (u_val, v_val) = (buf[uv_off + x] as i32 - 128, buf[uv_off + x + 1] as i32 - 128);
-                let (rv, guv, bu) = (m.rv * v_val, m.gu * u_val + m.gv * v_val, m.bu * u_val);
-                out0[x].write(m.rgb_with_chroma(yr0[x] as i32, rv, guv, bu));
-                out1[x].write(m.rgb_with_chroma(yr1[x] as i32, rv, guv, bu));
+                let (rv, guv, bu) = m.chroma(buf[uv_off + x], buf[uv_off + x + 1]);
+                out0[x].write(m.rgb_with_chroma(yr0[x], rv, guv, bu));
+                out1[x].write(m.rgb_with_chroma(yr1[x], rv, guv, bu));
             } else {
                 out0[x].write(egui::Color32::BLACK);
                 out1[x].write(egui::Color32::BLACK);
@@ -740,7 +780,7 @@ fn nv12_to_image(buf: &[u8], stride: usize, coded_h: usize, w: usize, h: usize, 
             for (x, slot) in out.iter_mut().enumerate() {
                 let cx = x & !1;
                 if cx + 1 < uv_row.len() {
-                    slot.write(m.rgb(yr[x] as i32, uv_row[cx], uv_row[cx + 1]));
+                    slot.write(m.rgb(yr[x], uv_row[cx], uv_row[cx + 1]));
                 } else {
                     slot.write(egui::Color32::BLACK);
                 }
@@ -764,10 +804,10 @@ mod mf {
     use windows::Win32::Media::MediaFoundation::{
         IMFActivate, IMFMediaType, IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
         MFShutdown, MFStartup, MFTEnumEx, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER,
-        MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
         MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFVideoArea,
         MFVideoFormat_H264, MFVideoFormat_NV12, MFSTARTUP_LITE, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
-        MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE,
+        MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE,
         MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_VERSION,
     };
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
@@ -867,9 +907,8 @@ mod mf {
             let init = (|| -> anyhow::Result<Self> {
                 let mft = create_mft(codec)?;
                 unsafe {
-                    if let Ok(attrs) = mft.GetAttributes() {
-                        let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
-                    }
+                    // Keep default multi-threaded frame decoding enabled (do not set MF_LOW_LATENCY=1,
+                    // which forces single-threaded decode and causes stutters on 60fps high-bitrate gaming videos).
                     let in_mt: IMFMediaType = MFCreateMediaType()?;
                     in_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
                     in_mt.SetGUID(&MF_MT_SUBTYPE, &subtype_for(codec))?;
@@ -955,6 +994,19 @@ mod mf {
                 let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
             }
             self.need_params = true;
+        }
+
+        #[cfg(test)]
+        pub fn command_drain(
+            &mut self,
+            colors: Colors,
+            drop_before: Option<f64>,
+            out: &mut Vec<(f64, Option<egui::ColorImage>)>,
+        ) -> anyhow::Result<()> {
+            unsafe {
+                let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+            }
+            self.drain(colors, drop_before, out)
         }
 
         pub fn decode(
@@ -1196,10 +1248,10 @@ impl VideoDecoder {
     }
 }
 
-// Bound memory by splitting response chunks: up to 16 MiB of compressed video can
-// be fetched ahead while the decoder works, so high-bitrate fragment boundaries never stall.
+// Bound memory by splitting response chunks: up to 32 MiB of compressed video can
+// be fetched ahead while the decoder works, so high-bitrate 60fps gaming fragments never stall.
 const PREFETCH_PART_BYTES: usize = 64 * 1024;
-const PREFETCH_PARTS: usize = 256;
+const PREFETCH_PARTS: usize = 512;
 
 enum FragmentPart {
     Data(Vec<u8>),
@@ -1315,13 +1367,14 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
     let _dl_guard = StopGuard(dl_stop.clone());
     let rx = spawn_fragment_prefetcher(fragments.clone(), url.into_inner(), http.clone(), stream.user_agent, dl_stop, seek_req.clone());
 
-    let ready_cap = if stream.height >= 2160 { 8 } else if stream.height >= 1440 { 16 } else { READY };
+    let ready_cap = if stream.height >= 2160 { 10 } else if stream.height >= 1440 { 20 } else { READY };
     let mut next = start_frag;
     let mut last_out = fragments[next].start;
     let mut restart = None;
     let mut consecutive_late: u32 = 0;
     let mut waiting_since = Some((std::time::Instant::now(), fragments[next].start));
     let mut decoded_batch: Vec<(f64, Option<egui::ColorImage>)> = Vec::new();
+    let mut annex_b_buf: Vec<u8> = Vec::new();
     let showing_from = |last_out: f64| shared.frames.lock().unwrap().front().map_or(last_out, |f| f.pts);
     'play: while !shared.stop.load(Ordering::Relaxed) {
         let clock = video_clock(status);
@@ -1397,13 +1450,14 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
             if waiting_since.is_none() && track.codec == VideoCodec::H264 && sample.pts < clock - LATE && disposable(data, track.nal_len) {
                 continue;
             }
-            let raw_input: std::borrow::Cow<'_, [u8]> = if track.codec == VideoCodec::H264 {
-                std::borrow::Cow::Owned(annex_b(data, track.nal_len))
+            let raw_input: &[u8] = if track.codec == VideoCodec::H264 {
+                annex_b_into(data, track.nal_len, &mut annex_b_buf);
+                &annex_b_buf
             } else {
-                std::borrow::Cow::Borrowed(data)
+                data
             };
             let drop_before = waiting_since.is_none().then_some(clock - LATE);
-            decoder.decode(&raw_input, sample.pts, track.colors, drop_before, &mut decoded_batch);
+            decoder.decode(raw_input, sample.pts, track.colors, drop_before, &mut decoded_batch);
             for (pts, image) in decoded_batch.drain(..) {
                 last_out = pts;
                 let clock = video_clock(status);
@@ -1411,7 +1465,7 @@ fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, share
                 let Some(image) = image.filter(|_| first_frame || pts >= clock - LATE) else {
                     if pts < clock - 0.6 {
                         consecutive_late += 1;
-                        if consecutive_late >= 15 {
+                        if consecutive_late >= 30 {
                             let target = fragment_at(&fragments, clock);
                             if target >= next {
                                 restart = Some(target);
@@ -1583,7 +1637,7 @@ fn scaled_image(yuv: &openh264::decoder::DecodedYUV, step: usize, colors: Colors
         let (ur, vr) = (&u[sy / 2 * us..], &v[sy / 2 * vs..]);
         for ox in 0..ow {
             let sx = ox * step;
-            let l = if step > 1 { (row[sx] as i32 + row[sx + 1] as i32 + below[sx] as i32 + below[sx + 1] as i32 + 2) >> 2 } else { row[sx] as i32 };
+            let l = if step > 1 { ((row[sx] as u16 + row[sx + 1] as u16 + below[sx] as u16 + below[sx + 1] as u16 + 2) >> 2) as u8 } else { row[sx] };
             pixels.push(m.rgb(l, ur[sx / 2], vr[sx / 2]));
         }
     }
@@ -2183,9 +2237,8 @@ mod tests {
         let mut out = Vec::new();
         mf.decode(&stream, 1.25, Colors::default(), None, &mut out).unwrap();
         if out.is_empty() {
-            // MFT may hold the first frame until another input or flush.
-            let stream2 = enc.encode(&yuv).unwrap().to_vec();
-            mf.decode(&stream2, 1.29, Colors::default(), None, &mut out).unwrap();
+            // Without MF_LOW_LATENCY, Windows MFT pipelines frames until more arrive or drain is signaled.
+            mf.command_drain(Colors::default(), None, &mut out).unwrap();
         }
         assert!(!out.is_empty(), "MF H.264 decoder returned no frames");
         let (pts, img) = &out[0];
