@@ -818,6 +818,7 @@ pub struct App {
     restricted_mode: bool,
     /// Settings › Song info: the language and country titles and names come in.
     locale: crate::locale::Locale,
+    locale_custom: bool,
     /// The song version playing in place of the current music video, or the music video
     /// playing in place of the current song.
     playing_as: Option<PlayingAs>,
@@ -1242,7 +1243,14 @@ impl App {
         crate::listenbrainz::init(backend.data_dir());
         let restricted_mode = get("restricted_mode").is_some_and(|v| v == "1");
         backend.set_hide_explicit(hide_explicit, restricted_mode);
-        let locale = crate::locale::Locale::from_codes_or_ui(get("content_language").as_deref(), get("content_country").as_deref(), &crate::i18n::current());
+        let explicit_locale = get("content_locale_custom").map(|v| v == "1");
+        let (locale, locale_custom) = crate::locale::Locale::resolve_saved(
+            get("content_language").as_deref(),
+            get("content_country").as_deref(),
+            explicit_locale,
+            &crate::i18n::current(),
+        );
+        log::info!("content locale: hl={} gl={} (custom={})", locale.hl, locale.gl, locale_custom);
         backend.set_locale(locale);
         let show_podcasts = get("podcasts").is_some_and(|v| v == "1");
         let show_comments = get("comments").is_some_and(|v| v == "1");
@@ -1448,6 +1456,7 @@ impl App {
             show_comments,
             restricted_mode,
             locale,
+            locale_custom,
             playing_as: None,
             video_choice: None,
             music_videos: Default::default(),
@@ -3292,6 +3301,7 @@ impl eframe::App for App {
         storage.set_string("restricted_mode", b(self.restricted_mode));
         storage.set_string("content_language", self.locale.hl.to_owned());
         storage.set_string("content_country", self.locale.gl.to_owned());
+        storage.set_string("content_locale_custom", b(self.locale_custom));
         let folder = crate::downloads::folder();
         storage.set_string("download_dir", if folder == crate::downloads::default_folder() { String::new() } else { folder.display().to_string() });
         storage.set_string("download_folder_per_list", b(crate::downloads::per_list()));

@@ -19,10 +19,30 @@ impl Default for Locale {
 
 impl Locale {
     /// From saved codes; one YouTube doesn't list falls back to the default.
+    #[cfg(test)]
     pub fn from_codes(hl: Option<&str>, gl: Option<&str>) -> Self {
         Self {
             hl: hl.and_then(language).map_or(ENGLISH.hl, |l| l.0),
             gl: gl.and_then(country).map_or(ENGLISH.gl, |c| c.0),
+        }
+    }
+
+    /// Resolve persisted content locale settings, migrating legacy auto-saved `en`/`US`
+    /// defaults (written before `content_locale_custom` existed) to the active UI/system
+    /// locale so non-English users don't stay locked to English feeds and dubs.
+    pub fn resolve_saved(hl: Option<&str>, gl: Option<&str>, explicit: Option<bool>, ui_locale: &str) -> (Self, bool) {
+        match explicit {
+            Some(true) => (Self::from_codes_or_ui(hl, gl, ui_locale), true),
+            Some(false) => (Self::from_codes_or_ui(None, None, ui_locale), false),
+            None => {
+                let is_legacy_default = hl.is_none_or(|h| h.is_empty() || h == ENGLISH.hl)
+                    && gl.is_none_or(|g| g.is_empty() || g == ENGLISH.gl);
+                if is_legacy_default {
+                    (Self::from_codes_or_ui(None, None, ui_locale), false)
+                } else {
+                    (Self::from_codes_or_ui(hl, gl, ui_locale), true)
+                }
+            }
         }
     }
 
@@ -269,6 +289,30 @@ mod tests {
         assert_eq!(Locale::from_codes(Some("ja"), Some("JP")), Locale { hl: "ja", gl: "JP" });
         assert_eq!(Locale::from_codes(Some("klingon"), None), ENGLISH);
         assert_eq!(Locale::from_codes(None, Some("XX")), ENGLISH);
+    }
+
+    #[test]
+    fn resolve_saved_migrates_legacy_en_us_default_to_ui_locale() {
+        assert_eq!(
+            Locale::resolve_saved(Some("en"), Some("US"), None, "tr-TR"),
+            (Locale { hl: "tr", gl: "TR" }, false),
+        );
+        assert_eq!(
+            Locale::resolve_saved(Some("en"), Some("US"), Some(true), "tr-TR"),
+            (Locale { hl: "en", gl: "US" }, true),
+        );
+        assert_eq!(
+            Locale::resolve_saved(Some("ja"), Some("JP"), None, "tr-TR"),
+            (Locale { hl: "ja", gl: "JP" }, true),
+        );
+        assert_eq!(
+            Locale::resolve_saved(Some("en"), Some("US"), Some(false), "tr-TR"),
+            (Locale { hl: "tr", gl: "TR" }, false),
+        );
+        assert_eq!(
+            Locale::resolve_saved(None, None, None, "tr-TR"),
+            (Locale { hl: "tr", gl: "TR" }, false),
+        );
     }
 
     #[test]

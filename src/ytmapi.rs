@@ -109,6 +109,10 @@ impl Api {
         *self.locale.read().unwrap()
     }
 
+    pub fn timezone(&self) -> (&str, i32) {
+        (&self.tz.0, self.tz.1)
+    }
+
     pub fn account(&self) -> Option<Arc<Session>> {
         self.account.read().unwrap().clone()
     }

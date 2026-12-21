@@ -81,14 +81,30 @@ fn audio_format_in_language<'a>(formats: &'a [Value], itag: u64, language: &str)
     };
     let is_auto_dub = |f: &Value| {
         f["xtags"].as_str().is_some_and(is_auto_dubbed_xtags)
-            || f["audioTrack"]["displayName"].as_str().is_some_and(|n| n.to_ascii_lowercase().contains("auto-dub"))
+            || f["audioTrack"]["displayName"].as_str().is_some_and(|n| {
+                let lower = n.to_ascii_lowercase();
+                lower.contains("auto-dub") || lower.contains("otomatik dublaj")
+            })
     };
-    let allow_auto_dub = !primary.eq_ignore_ascii_case("en");
     let same = || formats.iter().filter(|f| f["itag"] == itag);
+    let has_non_en_original = primary.eq_ignore_ascii_case("en")
+        && same().any(|f| {
+            let is_orig = f["xtags"].as_str().is_some_and(is_original)
+                || (!is_dubbed_format(f) && is_original_audio_track(f));
+            let track_prim = track_language(f).and_then(|v| v.split(['-', '_']).next());
+            is_orig && track_prim.is_some_and(|p| !p.eq_ignore_ascii_case("en"))
+        });
+    let allow_auto_dub = !primary.eq_ignore_ascii_case("en");
     let pick = |exact: bool| {
         same()
             .find(|f| matches_lang(f, exact) && (f["xtags"].as_str().is_some_and(is_original) || is_original_audio_track(f)))
-            .or_else(|| same().find(|f| matches_lang(f, exact) && !is_auto_dub(f)))
+            .or_else(|| {
+                if has_non_en_original {
+                    None
+                } else {
+                    same().find(|f| matches_lang(f, exact) && !is_auto_dub(f))
+                }
+            })
             .or_else(|| allow_auto_dub.then(|| same().find(|f| matches_lang(f, exact))).flatten())
     };
     pick(true).or_else(|| pick(false))
@@ -662,6 +678,19 @@ mod tests {
         assert!(pick_audio_lang(&resp, "test", Want::Play, "test", Some("de")).is_err());
         let original = pick_audio(&resp, "test", Want::Play, "test").unwrap();
         assert!(original.opus);
+    }
+
+    #[test]
+    fn english_locale_never_forces_english_dub_over_turkish_original() {
+        let resp = json!({"streamingData":{"adaptiveFormats":[
+            {"itag":140, "url":"https://a/140/en-US.3", "contentLength":"100", "xtags":"acont=dubbed:lang=en", "audioTrack":{"id":"en-US.3", "displayName":"English (US)", "audioIsDefault":true}},
+            {"itag":140, "url":"https://a/140/en-auto.3", "contentLength":"100", "xtags":"acont=dubbed-auto:lang=en", "audioTrack":{"id":"en.3", "displayName":"English auto-dubbed", "audioIsDefault":false}},
+            {"itag":140, "url":"https://a/140/tr.4", "contentLength":"100", "xtags":"acont=original:lang=tr", "audioTrack":{"id":"tr.4", "displayName":"Turkish original", "audioIsDefault":false}}
+        ]}});
+        assert!(!has_alternate_audio_language(&resp, "en", &[140]));
+        assert!(pick_audio_lang(&resp, "test", Want::Play, "test", Some("en")).is_err());
+        let tr = pick_audio_lang(&resp, "test", Want::Play, "test", Some("tr")).unwrap();
+        assert_eq!(tr.url, "https://a/140/tr.4");
     }
 
     #[test]

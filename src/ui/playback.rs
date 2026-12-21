@@ -1278,6 +1278,52 @@ impl App {
         self.mood = None;
         self.lists.outdate();
         self.home_mood = false;
+        self.yt_state.home = None;
+        self.yt_state.subscriptions = None;
+        self.yt_state.watch = None;
+        self.yt_state.channel = None;
+        self.yt_state.search_results = None;
+        self.yt_state.lib_history = None;
+        self.yt_state.lib_watch_later = None;
+        self.yt_state.lib_liked = None;
+        self.yt_state.lib_playlists = None;
+        if self.app_mode == super::AppMode::YouTube {
+            use super::Page;
+            match self.page.clone() {
+                Page::YtHome => {
+                    self.yt_state.home_loading = true;
+                    self.yt_state.home_error = None;
+                    self.backend.request(Req::YtHome { params: self.yt_state.home_chip.clone(), continuation: None, prev_ids: Vec::new() });
+                }
+                Page::YtSubscriptions if self.logged_in => {
+                    self.yt_state.subs_loading = true;
+                    self.yt_state.subs_error = None;
+                    self.backend.request(Req::YtSubscriptions { continuation: None });
+                }
+                Page::YtWatch(id) => {
+                    self.yt_state.watch_loading = true;
+                    self.yt_state.watch_error = None;
+                    self.backend.request(Req::YtWatch { video_id: id });
+                }
+                Page::YtChannel(id) => {
+                    self.yt_state.channel_loading = true;
+                    self.yt_state.channel_error = None;
+                    self.backend.request(Req::YtChannel { id, tab: self.yt_state.channel_tab, continuation: None });
+                }
+                Page::YtSearch(q) => {
+                    self.yt_state.search_loading = true;
+                    self.yt_state.search_error = None;
+                    self.backend.request(Req::YtSearch { query: q, filter: self.yt_state.search_filter, continuation: None });
+                }
+                Page::YtLibrary(kind) if self.logged_in => {
+                    self.yt_state.lib_loading = true;
+                    self.yt_state.lib_error = None;
+                    self.backend.request(Req::YtLibrary { kind, continuation: None });
+                }
+                _ => {}
+            }
+            return;
+        }
         self.request_home(None);
         if self.logged_in {
             self.backend.request(Req::Library);

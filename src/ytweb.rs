@@ -259,21 +259,28 @@ pub struct YtWatchData {
 
 async fn post(api: &Api, endpoint: &str, mut body: Value, use_auth: bool) -> anyhow::Result<Value> {
     let loc = api.locale();
+    let (tz_name, tz_offset) = api.timezone();
     body["context"] = json!({
         "client": {
             "clientName": "WEB",
             "clientVersion": WEB_CLIENT_VERSION,
             "hl": loc.hl,
             "gl": loc.gl,
-            "utcOffsetMinutes": 0,
+            "timeZone": tz_name,
+            "utcOffsetMinutes": tz_offset,
         }
     });
+    let accept_lang = if loc.hl.eq_ignore_ascii_case("en") {
+        "en-US,en;q=0.9".to_owned()
+    } else {
+        format!("{}-{}, {};q=0.9", loc.hl, loc.gl, loc.hl)
+    };
     let url = format!("{ORIGIN}/youtubei/v1/{endpoint}?prettyPrint=false");
     let http = crate::proxy::http();
     let mut req = http
         .post(&url)
         .query(&[("hl", loc.hl), ("gl", loc.gl)])
-        .header(reqwest::header::ACCEPT_LANGUAGE, format!("{},en;q=0.5", loc.hl))
+        .header(reqwest::header::ACCEPT_LANGUAGE, accept_lang)
         .header("User-Agent", webmusic::UA)
         .header("Origin", ORIGIN)
         .header("Referer", format!("{ORIGIN}/"))
@@ -286,7 +293,7 @@ async fn post(api: &Api, endpoint: &str, mut body: Value, use_auth: bool) -> any
     if let Some(ref s) = session {
         req = s.sign(req, ORIGIN)?;
     } else {
-        req = req.header("Cookie", CONSENT);
+        req = req.header("Cookie", format!("{CONSENT}; PREF=hl={}&gl={}", loc.hl, loc.gl));
     }
 
     let resp = req.send().await?;

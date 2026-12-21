@@ -3863,6 +3863,7 @@ fn settings_song_info(app: &mut App, ui: &mut Ui) {
         });
     });
     if pick != app.locale {
+        app.locale_custom = true;
         app.locale = pick;
         app.set_locale();
     }
