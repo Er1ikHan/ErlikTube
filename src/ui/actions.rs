@@ -811,6 +811,21 @@ impl App {
                     super::youtube::shorts_step(self, -1);
                 }
             }
+            if !self.mini.busy() && !self.fullscreen && self.app_mode == super::AppMode::YouTube {
+                let toggle_mini = ctx.input(|i| {
+                    let bare = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
+                    bare && i.events.iter().any(|e| match e {
+                        egui::Event::Key { key: egui::Key::I, pressed: true, repeat: false, modifiers, .. } => {
+                            !modifiers.ctrl && !modifiers.alt && !modifiers.command
+                        }
+                        egui::Event::Text(text) => matches!(text.as_str(), "i" | "I" | "ı" | "İ"),
+                        _ => false,
+                    })
+                });
+                if toggle_mini {
+                    super::youtube::toggle_yt_miniplayer(self);
+                }
+            }
         }
         if undo && self.undo.is_some() {
             self.actions.push(Action::Undo);

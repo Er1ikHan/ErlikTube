@@ -199,6 +199,9 @@ pub enum Req {
     YtWatchLaterAdd { video_id: String },
     YtDownloadVideo { track: Track, max_height: u32 },
     YtMyChannel,
+    YtAskBootstrap { video_id: String, continuation: String },
+    YtAskChip { video_id: String, continuation: String },
+    YtAskMessage { video_id: String, text: String, cmd: crate::ytweb::YtAskCommand, player_offset_ms: u64 },
 }
 
 impl Req {
@@ -273,12 +276,13 @@ impl Req {
             Req::YtWatchLaterAdd { .. } => crate::tr!("yt-nav-watch-later"),
             Req::YtDownloadVideo { .. } => crate::tr!("yt-req-download-video"),
             Req::YtMyChannel => crate::tr!("yt-nav-your-channel"),
+            Req::YtAskBootstrap { .. } | Req::YtAskChip { .. } | Req::YtAskMessage { .. } => crate::tr!("yt-ask-gemini"),
         }
     }
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::Lyrics { .. } | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::KeptListed { .. } | Req::SongAlbum(_) | Req::YtWatch { .. } | Req::YtShortsMore { .. } | Req::YtCaptions { .. } | Req::YtCaptionCues { .. } | Req::YtGenerateAiCaptions { .. } | Req::YtMyChannel)
+        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::Lyrics { .. } | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::KeptListed { .. } | Req::SongAlbum(_) | Req::YtWatch { .. } | Req::YtShortsMore { .. } | Req::YtCaptions { .. } | Req::YtCaptionCues { .. } | Req::YtGenerateAiCaptions { .. } | Req::YtMyChannel | Req::YtAskBootstrap { .. } | Req::YtAskChip { .. } | Req::YtAskMessage { .. })
     }
 }
 
@@ -762,6 +766,8 @@ pub enum Resp {
     YtWatchLaterAdded { res: Result<(), String> },
     YtVideoDownloaded { title: String, path: PathBuf },
     YtMyChannel(Option<String>),
+    YtAsk { video_id: String, res: Result<crate::ytweb::YtAskResponse, String> },
+    Premium(bool),
 }
 
 impl Resp {
@@ -806,6 +812,8 @@ impl Resp {
                 | Resp::YtShortsMore { .. }
                 | Resp::YtWatchLaterAdded { .. }
                 | Resp::YtMyChannel(_)
+                | Resp::YtAsk { .. }
+                | Resp::Premium(_)
         )
     }
 
@@ -1320,6 +1328,16 @@ const PLAY_SONG_WAIT: std::time::Duration = std::time::Duration::from_millis(250
 const EARLY_VIDEO_AFTER: std::time::Duration = std::time::Duration::from_millis(200);
 /// A prefetch has until the song before it ends.
 const PREFETCH_SONG_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Monotonic clientMessageId for YouTube's built-in Ask (Gemini) endpoint.
+fn next_ask_message_id() -> String {
+    static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_millis() as u64);
+    let id = LAST_MS.try_update(Ordering::Relaxed, Ordering::Relaxed, |prev| Some(now_ms.max(prev + 1))).unwrap_or(now_ms);
+    format!("youchat-{id}")
+}
 
 /// The playlists made lately, and when.
 type NewPlaylists = std::sync::Mutex<Vec<(String, std::time::Instant)>>;
@@ -2514,6 +2532,20 @@ impl Backend {
                 Req::YtMyChannel => {
                     let id = crate::ytweb::my_channel_id(api).await.unwrap_or(None);
                     Resp::YtMyChannel(id)
+                }
+                Req::YtAskBootstrap { video_id, continuation } => {
+                    let res = crate::ytweb::ask_bootstrap(api, &continuation).await.map_err(|e| format!("{e:#}"));
+                    Resp::YtAsk { video_id, res }
+                }
+                Req::YtAskChip { video_id, continuation } => {
+                    let msg_id = next_ask_message_id();
+                    let res = crate::ytweb::ask_chip(api, &continuation, &msg_id).await.map_err(|e| format!("{e:#}"));
+                    Resp::YtAsk { video_id, res }
+                }
+                Req::YtAskMessage { video_id, text, cmd, player_offset_ms } => {
+                    let msg_id = next_ask_message_id();
+                    let res = crate::ytweb::ask_query(api, &cmd, &msg_id, &text, player_offset_ms).await.map_err(|e| format!("{e:#}"));
+                    Resp::YtAsk { video_id, res }
                 }
             }))
         }
@@ -4126,6 +4158,8 @@ impl Backend {
             Ok(p) => {
                 log::info!("account has Premium: {p}");
                 *premium = Ok(p);
+                let _ = self.tx.send(Resp::Premium(p));
+                (self.wake)();
                 p
             }
             Err(e) => {

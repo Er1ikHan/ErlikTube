@@ -1343,8 +1343,8 @@ fn spawn_fragment_prefetcher(
 
 fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, shared: &Shared) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    // One for all of the video's requests: once on the second host, each goes there.
-    let url = RefCell::new(stream.url.clone());
+    // One for all of the video's requests: skip any recently stalled host immediately.
+    let url = RefCell::new(crate::stream::prefer_healthy_host(stream.url.clone()));
     // The header and the index after it, in one request.
     let start = Download { rt: &rt, http, url: &url, user_agent: stream.user_agent, from: 0, to: stream.index.1, resp: None, tries: 0 }.all()?;
     let head = start.get(..=stream.init_end as usize).ok_or_else(|| anyhow::anyhow!("short header"))?;
@@ -1559,12 +1559,29 @@ impl Download<'_> {
             if at > self.to {
                 return Ok(false);
             }
+            let cur_url = self.url.borrow().clone();
+            let has_backup = crate::stream::second_host(&cur_url).is_some();
+            let first_wait = if has_backup { Duration::from_secs(4) } else { Duration::from_secs(15) };
+            let chunk_wait = if has_backup && buf.is_empty() { Duration::from_secs(4) } else { Duration::from_secs(15) };
             let got = self.rt.block_on(async {
                 if self.resp.is_none() {
-                    let url = format!("{}&range={at}-{}", self.url.borrow(), self.to);
-                    self.resp = Some(self.http.get(&url).header("User-Agent", self.user_agent).timeout(Duration::from_secs(30)).send().await.map_err(reqwest::Error::without_url)?.error_for_status().map_err(reqwest::Error::without_url)?);
+                    let url = format!("{cur_url}&range={at}-{}", self.to);
+                    let resp = tokio::time::timeout(
+                        first_wait,
+                        self.http.get(&url).header("User-Agent", self.user_agent).send(),
+                    )
+                    .await
+                    .map_err(|_| anyhow::Error::new(VideoStalled))?
+                    .map_err(reqwest::Error::without_url)?
+                    .error_for_status()
+                    .map_err(reqwest::Error::without_url)?;
+                    self.resp = Some(resp);
                 }
-                anyhow::Ok(self.resp.as_mut().expect("just set").chunk().await.map_err(reqwest::Error::without_url)?)
+                let chunk = tokio::time::timeout(chunk_wait, self.resp.as_mut().expect("just set").chunk())
+                    .await
+                    .map_err(|_| anyhow::Error::new(VideoStalled))?
+                    .map_err(reqwest::Error::without_url)?;
+                anyhow::Ok(chunk)
             });
             match got {
                 Ok(Some(chunk)) => {
@@ -1588,6 +1605,7 @@ impl Download<'_> {
                     // Not a try lost: the first host was never going to answer.
                     let next = unresponsive(&e).then(|| crate::stream::second_host(&self.url.borrow())).flatten();
                     if let Some(next) = next {
+                        crate::stream::mark_host_bad(&self.url.borrow());
                         log::warn!("video host unreachable or not answering, trying the other one YouTube named");
                         *self.url.borrow_mut() = next;
                         continue;
@@ -1608,10 +1626,22 @@ impl Download<'_> {
     }
 }
 
-/// Refused, or nothing in the request's 30 s: worth the second host. A status (a 403 for
+#[derive(Debug)]
+struct VideoStalled;
+
+impl std::fmt::Display for VideoStalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("video host stalled")
+    }
+}
+
+impl std::error::Error for VideoStalled {}
+
+/// Refused, stalled, or timed out: worth the second host. A status (a 403 for
 /// an expired URL) isn't the host's doing.
 fn unresponsive(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect() || e.is_timeout())
+    e.is::<VideoStalled>()
+        || e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect() || e.is_timeout())
 }
 
 // ---------------------------------------------------------------------------- looping clips

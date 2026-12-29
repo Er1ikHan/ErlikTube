@@ -785,7 +785,7 @@ pub struct App {
     /// The video on show or on its way, by id.
     video: Option<(String, Option<crate::video::Player>)>,
     /// Generation waiting for its first picture and whether the listener wants playback.
-    video_start_gate: Option<(u64, bool)>,
+    video_start_gate: Option<(u64, bool, std::time::Instant)>,
     video_frame: Option<egui::TextureHandle>,
     /// Full screen fills the screen with the video, past the black bars that came with it.
     video_fill: bool,
@@ -1027,6 +1027,7 @@ pub struct App {
 
     // account / misc
     logged_in: bool,
+    pub(super) yt_premium: bool,
     /// The Spotify transfer, running on the network runtime.
     transfer: Arc<crate::transfer::Transfer>,
     xfer: transfer::Setup,
@@ -1640,6 +1641,7 @@ impl App {
             lyric_clock: Default::default(),
             record_angle: 0.0,
             logged_in,
+            yt_premium: false,
             signing_in: Default::default(),
             cookie_import_open: false,
             cookie_input: String::new(),
@@ -1964,8 +1966,45 @@ impl App {
                 _ => {}
             }
         }
-        if matches!(self.page, Page::YtSearch(_)) {
-            self.yt_state.search_results = None;
+        match self.page.clone() {
+            Page::YtHome => {
+                let prev_ids: Vec<String> = self
+                    .yt_state
+                    .home
+                    .as_ref()
+                    .map(|h| h.videos.iter().take(6).map(|v| v.id.clone()).collect())
+                    .unwrap_or_default();
+                self.yt_state.home_loading = true;
+                self.yt_state.home_loading_since = None;
+                self.yt_state.home_error = None;
+                self.backend.request(Req::YtHome { params: self.yt_state.home_chip.clone(), continuation: None, prev_ids });
+                return;
+            }
+            Page::YtSubscriptions if self.logged_in => {
+                self.yt_state.subs_loading = true;
+                self.yt_state.subs_loading_since = None;
+                self.yt_state.subs_error = None;
+                self.backend.request(Req::YtSubscriptions { continuation: None });
+                return;
+            }
+            Page::YtLibrary(kind) if self.logged_in => {
+                self.yt_state.lib_loading = true;
+                self.yt_state.lib_loading_since = None;
+                self.yt_state.lib_error = None;
+                self.backend.request(Req::YtLibrary { kind, continuation: None });
+                return;
+            }
+            Page::YtChannel(id) => {
+                self.yt_state.channel_loading = true;
+                self.yt_state.channel_loading_since = None;
+                self.yt_state.channel_error = None;
+                self.backend.request(Req::YtChannel { id, tab: self.yt_state.channel_tab, continuation: None });
+                return;
+            }
+            Page::YtSearch(_) => {
+                self.yt_state.search_results = None;
+            }
+            _ => {}
         }
         let changed = self.page_changed;
         self.page_loaded();
@@ -2038,34 +2077,26 @@ impl App {
                 None
             }
             Page::Library(_) if self.logged_in => Some(Req::Library),
-            Page::YtHome => {
-                let prev_ids: Vec<String> = self
-                    .yt_state
-                    .home
-                    .as_ref()
-                    .map(|h| h.videos.iter().take(6).map(|v| v.id.clone()).collect())
-                    .unwrap_or_default();
+            Page::YtHome if self.yt_state.home.is_none() && !self.yt_state.home_loading => {
                 self.yt_state.home_loading = true;
+                self.yt_state.home_loading_since = None;
                 self.yt_state.home_error = None;
-                Some(Req::YtHome { params: self.yt_state.home_chip.clone(), continuation: None, prev_ids })
+                Some(Req::YtHome { params: self.yt_state.home_chip.clone(), continuation: None, prev_ids: Vec::new() })
             }
-            Page::YtSubscriptions => {
-                if self.logged_in {
-                    self.yt_state.subs_loading = true;
-                    self.yt_state.subs_error = None;
-                    Some(Req::YtSubscriptions { continuation: None })
-                } else {
-                    None
-                }
+            Page::YtSubscriptions if self.logged_in && self.yt_state.subscriptions.is_none() && !self.yt_state.subs_loading => {
+                self.yt_state.subs_loading = true;
+                self.yt_state.subs_loading_since = None;
+                self.yt_state.subs_error = None;
+                Some(Req::YtSubscriptions { continuation: None })
             }
-            Page::YtLibrary(kind) => {
-                if self.logged_in {
-                    self.yt_state.lib_loading = true;
-                    self.yt_state.lib_error = None;
-                    Some(Req::YtLibrary { kind: *kind, continuation: None })
-                } else {
-                    None
-                }
+            Page::YtLibrary(kind) if self.logged_in && !self.yt_state.lib_loading && match kind {
+                YtLibKind::Playlists => self.yt_state.lib_playlists.is_none(),
+                k => self.yt_state.feed_for(*k).is_none(),
+            } => {
+                self.yt_state.lib_loading = true;
+                self.yt_state.lib_loading_since = None;
+                self.yt_state.lib_error = None;
+                Some(Req::YtLibrary { kind: *kind, continuation: None })
             }
             Page::YtSearch(q) if self.yt_state.search_query != *q || self.yt_state.search_results.is_none() => {
                 self.yt_state.search_query = q.clone();

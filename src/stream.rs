@@ -28,7 +28,12 @@ const WORKERS: usize = 4;
 const RETRIES: u32 = 6;
 /// A response that delivers nothing for this long is dead; a slow one that keeps
 /// delivering is fine, however long the block takes.
-const STALL: Duration = Duration::from_secs(20);
+const STALL: Duration = Duration::from_secs(15);
+/// When a googlevideo URL names a second host, fail over promptly if the primary
+/// host does not answer or deliver its first bytes.
+const FIRST_BYTE_FAILOVER: Duration = Duration::from_secs(4);
+/// Remember a stalled googlevideo host for this long so subsequent videos skip it immediately.
+const BAD_HOST_TTL: Duration = Duration::from_secs(10 * 60);
 /// googlevideo occasionally starts rejecting a URL partway through (HTTP 403);
 /// a freshly resolved URL for the same video resumes the download.
 const MAX_REFRESHES: u32 = 2;
@@ -482,10 +487,52 @@ impl UrlSlot {
         }
         // All of them or none: segments on two hosts would be two streams to keep track of.
         let Some(next) = urls.iter().map(|u| second_host(u)).collect::<Option<Vec<String>>>() else { return false };
+        mark_host_bad_name(tried_host);
         log::warn!("stream host unreachable or not answering, trying the other one YouTube named");
         urls.clone_from_slice(&next);
         true
     }
+}
+
+static BAD_HOSTS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, std::time::Instant>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+pub(crate) fn mark_host_bad_name(host: &str) {
+    if host.is_empty() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let mut bad = BAD_HOSTS.lock().unwrap_or_else(|e| e.into_inner());
+    bad.retain(|_, t| now.duration_since(*t) < BAD_HOST_TTL);
+    bad.insert(host.to_ascii_lowercase(), now);
+}
+
+pub(crate) fn mark_host_bad(url: &str) {
+    if let Some(host) = host_of(url) {
+        mark_host_bad_name(host);
+    }
+}
+
+pub(crate) fn is_host_bad(host: &str) -> bool {
+    let now = std::time::Instant::now();
+    let mut bad = BAD_HOSTS.lock().unwrap_or_else(|e| e.into_inner());
+    bad.retain(|_, t| now.duration_since(*t) < BAD_HOST_TTL);
+    bad.contains_key(&host.to_ascii_lowercase())
+}
+
+/// If `url` points at a googlevideo host that stalled recently and names a healthy
+/// backup host, switch straight to the backup before making any request.
+pub(crate) fn prefer_healthy_host(url: String) -> String {
+    let Some(host) = host_of(&url) else { return url };
+    if !is_host_bad(host) {
+        return url;
+    }
+    if let Some(next) = second_host(&url)
+        && host_of(&next).is_some_and(|h| !is_host_bad(h))
+    {
+        return next;
+    }
+    url
 }
 
 fn host_of(url: &str) -> Option<&str> {
@@ -552,7 +599,20 @@ pub async fn download(http: reqwest::Client, media: Media, ua: String, shared: A
 
 /// `download`, but before each block it waits while `ahead`'s buffer still has blocks
 /// to come that a reader may need: the playing song gets the bandwidth first.
-pub async fn download_behind(http: reqwest::Client, media: Media, ua: String, shared: Arc<Shared>, refresh: Option<Refresh>, ahead: Option<Ahead>) {
+pub async fn download_behind(http: reqwest::Client, mut media: Media, ua: String, shared: Arc<Shared>, refresh: Option<Refresh>, ahead: Option<Ahead>) {
+    match &mut media {
+        Media::File(url) => {
+            let next = prefer_healthy_host(std::mem::take(url));
+            *url = next;
+        }
+        Media::Segments(urls) | Media::TransportStream(urls) => {
+            for url in urls.iter_mut() {
+                let next = prefer_healthy_host(std::mem::take(url));
+                *url = next;
+            }
+        }
+        Media::Feed(_) => {}
+    }
     let segments = shared.segments.as_ref().map(|s| s.len());
     let transport_stream = matches!(&media, Media::TransportStream(_));
     // YouTube sometimes ends a Safari playlist with an empty segment shorter
@@ -716,12 +776,13 @@ enum Range {
 /// A range comes back with exactly its length; a segment's isn't known.
 async fn fetch(http: &reqwest::Client, url: &str, ua: &str, range: Range) -> anyhow::Result<Bytes> {
     let stalled = || anyhow::Error::new(Stalled);
+    let head_wait = if second_host(url).is_some() { FIRST_BYTE_FAILOVER } else { STALL };
     let mut req = http.get(url).header("User-Agent", ua);
     if let Range::Header(a, b) = range {
         req = req.header("Range", format!("bytes={a}-{b}"));
     }
     // Errors leave the URL out: it carries the client's IP address and signatures (logs).
-    let mut resp = tokio::time::timeout(STALL, req.send())
+    let mut resp = tokio::time::timeout(head_wait, req.send())
         .await
         .map_err(|_| stalled())?
         .and_then(reqwest::Response::error_for_status)
@@ -734,7 +795,11 @@ async fn fetch(http: &reqwest::Client, url: &str, ua: &str, range: Range) -> any
         Range::Whole => None,
     };
     let mut buf = bytes::BytesMut::with_capacity(expect.or(resp.content_length()).unwrap_or(0) as usize);
-    while let Some(chunk) = tokio::time::timeout(STALL, resp.chunk()).await.map_err(|_| stalled())?.map_err(reqwest::Error::without_url)? {
+    loop {
+        let wait = if buf.is_empty() { head_wait } else { STALL };
+        let Some(chunk) = tokio::time::timeout(wait, resp.chunk()).await.map_err(|_| stalled())?.map_err(reqwest::Error::without_url)? else {
+            break;
+        };
         buf.extend_from_slice(&chunk);
     }
     if let Some(expect) = expect {
@@ -1505,6 +1570,16 @@ mod tests {
         refused.mark_after_bot_check();
         refused.fail("403".into(), true, true);
         assert!(refused.failure().unwrap().offer_backup);
+    }
+
+    #[test]
+    fn bad_host_cache_prefers_healthy_second_host() {
+        let primary = "https://rr1---sn-badhost-test.googlevideo.com/videoplayback?mn=sn-badhost-test%2Csn-goodhost-test&fvip=2&itag=140";
+        let expected = "https://rr2---sn-goodhost-test.googlevideo.com/videoplayback?mn=sn-badhost-test%2Csn-goodhost-test&fvip=2&itag=140";
+        assert_eq!(super::prefer_healthy_host(primary.to_owned()), primary);
+        super::mark_host_bad(primary);
+        assert!(super::is_host_bad("rr1---sn-badhost-test.googlevideo.com"));
+        assert_eq!(super::prefer_healthy_host(primary.to_owned()), expected);
     }
 
     #[test]

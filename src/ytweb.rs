@@ -243,6 +243,38 @@ pub struct YtCaptionCue {
     pub text: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YtAskCommand {
+    pub continuation: String,
+    pub click_tracking_params: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YtAskSuggestion {
+    pub label: String,
+    pub continuation: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YtAskMessage {
+    pub is_user: bool,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct YtAskBootstrap {
+    pub panel_continuation: Option<String>,
+    pub free_text_cmd: Option<YtAskCommand>,
+    pub suggestions: Vec<YtAskSuggestion>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct YtAskResponse {
+    pub messages: Vec<String>,
+    pub suggestions: Vec<YtAskSuggestion>,
+    pub free_text_cmd: Option<YtAskCommand>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct YtWatchData {
     pub video: Option<YtVideo>,
@@ -255,6 +287,7 @@ pub struct YtWatchData {
     pub channel_avatar: Option<String>,
     pub chapters: Vec<YtChapter>,
     pub related: Vec<YtVideo>,
+    pub ask: Option<YtAskBootstrap>,
 }
 
 async fn post(api: &Api, endpoint: &str, mut body: Value, use_auth: bool) -> anyhow::Result<Value> {
@@ -291,7 +324,7 @@ async fn post(api: &Api, endpoint: &str, mut body: Value, use_auth: bool) -> any
 
     let session = if use_auth { api.account() } else { None };
     if let Some(ref s) = session {
-        req = s.sign(req, ORIGIN)?;
+        req = s.sign_with_locale(req, ORIGIN, loc.hl, loc.gl)?;
     } else {
         req = req.header("Cookie", format!("{CONSENT}; PREF=hl={}&gl={}", loc.hl, loc.gl));
     }
@@ -787,6 +820,470 @@ pub async fn watch_next(api: &Api, video_id: &str) -> anyhow::Result<YtWatchData
     Ok(parse_watch_next(video_id, &v))
 }
 
+const ASK_PANEL_REQ: &str = "CONTINUATION_REQUEST_TYPE_GET_PANEL";
+const ASK_PANEL_MARKER_KEYS: [&str; 4] = ["identifier", "panelId", "panelIdentifier", "targetId"];
+const ASK_PANEL_MARKER_VALUES: [&str; 2] = ["PAyouchat", "engagement-panel-youchat"];
+
+async fn post_get_panel(api: &Api, mut body: Value, click_tracking: Option<&str>) -> anyhow::Result<YtAskResponse> {
+    let session = api.account().ok_or_else(|| anyhow::anyhow!("sign in to use Ask"))?;
+    let loc = api.locale();
+    let (tz_name, tz_offset) = api.timezone();
+    let mut client_ctx = json!({
+        "client": {
+            "clientName": "WEB",
+            "clientVersion": WEB_CLIENT_VERSION,
+            "hl": loc.hl,
+            "gl": loc.gl,
+            "timeZone": tz_name,
+            "utcOffsetMinutes": tz_offset,
+        }
+    });
+    if let Some(params) = click_tracking.filter(|s| !s.is_empty()) {
+        client_ctx["clickTracking"] = json!({ "clickTrackingParams": params });
+    }
+    body["context"] = client_ctx;
+
+    let accept_lang = if loc.hl.eq_ignore_ascii_case("en") {
+        "en-US,en;q=0.9".to_owned()
+    } else {
+        format!("{}-{}, {};q=0.9", loc.hl, loc.gl, loc.hl)
+    };
+    let url = format!("{ORIGIN}/youtubei/v1/get_panel?prettyPrint=false");
+    let http = crate::proxy::http();
+    let req = http
+        .post(&url)
+        .query(&[("hl", loc.hl), ("gl", loc.gl)])
+        .header(reqwest::header::ACCEPT_LANGUAGE, accept_lang)
+        .header("User-Agent", webmusic::UA)
+        .header("Origin", ORIGIN)
+        .header("Referer", format!("{ORIGIN}/"))
+        .header("X-YouTube-Client-Name", "1")
+        .header("X-YouTube-Client-Version", WEB_CLIENT_VERSION)
+        .timeout(Duration::from_secs(30))
+        .json(&body);
+    let req = session.sign_with_locale(req, ORIGIN, loc.hl, loc.gl)?;
+    let resp = req.send().await?;
+    let status = resp.status();
+    let set_cookies: Vec<String> = resp
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(str::to_owned))
+        .collect();
+    if !set_cookies.is_empty() {
+        api.keep(&session, set_cookies.iter().map(String::as_str));
+    }
+    let bytes = resp.bytes().await?;
+    if !status.is_success() {
+        let preview = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]);
+        anyhow::bail!("youtube get_panel HTTP {}: {}", status.as_u16(), preview);
+    }
+    let frames = decode_ask_wire_frames(&bytes)?;
+    Ok(parse_ask_panel_response(&frames))
+}
+
+pub async fn ask_bootstrap(api: &Api, continuation: &str) -> anyhow::Result<YtAskResponse> {
+    post_get_panel(api, json!({ "continuation": continuation }), None).await
+}
+
+pub async fn ask_chip(api: &Api, continuation: &str, client_msg_id: &str) -> anyhow::Result<YtAskResponse> {
+    post_get_panel(
+        api,
+        json!({
+            "continuation": continuation,
+            "formData": {
+                "inputComposerFormData": {
+                    "clientMessageId": client_msg_id
+                }
+            }
+        }),
+        None,
+    )
+    .await
+}
+
+pub async fn ask_query(
+    api: &Api,
+    cmd: &YtAskCommand,
+    client_msg_id: &str,
+    user_text: &str,
+    player_offset_ms: u64,
+) -> anyhow::Result<YtAskResponse> {
+    let input = user_text.trim();
+    anyhow::ensure!(!input.is_empty(), "empty question");
+    post_get_panel(
+        api,
+        json!({
+            "continuation": cmd.continuation,
+            "formData": {
+                "inputComposerFormData": {
+                    "clientMessageId": client_msg_id,
+                    "playerOffsetMs": player_offset_ms.to_string(),
+                    "userInputText": input
+                }
+            }
+        }),
+        cmd.click_tracking_params.as_deref(),
+    )
+    .await
+}
+
+pub(crate) fn decode_ask_wire_frames(bytes: &[u8]) -> anyhow::Result<Vec<Value>> {
+    let mut s = bytes;
+    if s.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        s = &s[3..];
+    }
+    fn trim_start(b: &[u8]) -> &[u8] {
+        let i = b.iter().position(|c| !c.is_ascii_whitespace()).unwrap_or(b.len());
+        &b[i..]
+    }
+    fn trim(b: &[u8]) -> &[u8] {
+        let a = trim_start(b);
+        let e = a.iter().rposition(|c| !c.is_ascii_whitespace()).map_or(0, |i| i + 1);
+        &a[..e]
+    }
+    s = trim_start(s);
+    for prefix in [b")]}'".as_slice(), b"for(;;);", b"while(1);"] {
+        if s.starts_with(prefix) {
+            s = &s[prefix.len()..];
+            if s.first() == Some(&b',') {
+                s = &s[1..];
+            }
+            s = trim_start(s);
+            break;
+        }
+    }
+    let plain = trim(s);
+    anyhow::ensure!(!plain.is_empty(), "empty get_panel response");
+
+    // Try length-prefixed frames first: "<digits>\r?\n<json bytes>"
+    if plain[0].is_ascii_digit() {
+        let mut rest = plain;
+        let mut frames = Vec::new();
+        let mut ok = true;
+        while !rest.is_empty() {
+            rest = trim_start(rest);
+            if rest.is_empty() {
+                break;
+            }
+            let Some(nl) = rest.iter().position(|&b| b == b'\n' || b == b'\r') else {
+                ok = false;
+                break;
+            };
+            let len_slice = trim(&rest[..nl]);
+            let Ok(len_str) = std::str::from_utf8(len_slice) else {
+                ok = false;
+                break;
+            };
+            let Ok(len) = len_str.parse::<usize>() else {
+                ok = false;
+                break;
+            };
+            if len == 0 {
+                ok = false;
+                break;
+            }
+            let mut after = &rest[nl..];
+            if after.starts_with(b"\r\n") {
+                after = &after[2..];
+            } else {
+                after = &after[1..];
+            }
+            if len > after.len() {
+                ok = false;
+                break;
+            }
+            let Ok(val) = serde_json::from_slice::<Value>(&after[..len]) else {
+                ok = false;
+                break;
+            };
+            if !val.is_object() && !val.is_array() {
+                ok = false;
+                break;
+            }
+            frames.push(val);
+            rest = &after[len..];
+        }
+        if ok && !frames.is_empty() {
+            return Ok(frames);
+        }
+    }
+
+    // Standard single JSON object or array
+    if let Ok(val) = serde_json::from_slice::<Value>(plain) {
+        if val.is_object() || val.is_array() {
+            return Ok(vec![val]);
+        }
+        anyhow::bail!("unexpected JSON root in get_panel response");
+    }
+
+    // Newline-delimited JSON (NDJSON)
+    if plain.contains(&b'\n') {
+        let mut frames = Vec::new();
+        for line in plain.split(|&b| b == b'\n') {
+            let line = trim(line);
+            if line.is_empty() {
+                continue;
+            }
+            let val: Value = serde_json::from_slice(line)?;
+            if val.is_object() || val.is_array() {
+                frames.push(val);
+            }
+        }
+        if !frames.is_empty() {
+            return Ok(frames);
+        }
+    }
+    anyhow::bail!("malformed get_panel response")
+}
+
+fn collect_ask_panels<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
+    match v {
+        Value::Object(map) => {
+            let is_panel = ASK_PANEL_MARKER_KEYS.iter().any(|k| {
+                map.get(*k)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| ASK_PANEL_MARKER_VALUES.contains(&s))
+            });
+            if is_panel {
+                out.push(v);
+                return;
+            }
+            for (k, child) in map {
+                if k == "PAyouchat" {
+                    out.push(child);
+                } else {
+                    collect_ask_panels(child, out);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_ask_panels(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_ask_command(v: &Value) -> Option<YtAskCommand> {
+    let inner = v.get("innertubeCommand")?;
+    let cont = inner.get("continuationCommand")?;
+    if cont.get("request").and_then(Value::as_str) != Some(ASK_PANEL_REQ) {
+        return None;
+    }
+    let token = cont.get("token").and_then(Value::as_str)?.trim();
+    if token.is_empty() {
+        return None;
+    }
+    let click_tracking_params = inner
+        .get("clickTrackingParams")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(YtAskCommand {
+        continuation: token.to_owned(),
+        click_tracking_params,
+    })
+}
+
+fn extract_ask_chips(chips_data: &Value, out: &mut Vec<YtAskSuggestion>) {
+    let Some(arr) = chips_data.get("chipData").and_then(Value::as_array) else { return };
+    for chip in arr {
+        let Some(cont) = chip.get("continuation").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let label = chip.get("text").map(text_of).unwrap_or_default();
+        let label = label.trim();
+        if label.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|s| s.label == label) {
+            out.push(YtAskSuggestion {
+                label: label.to_owned(),
+                continuation: cont.to_owned(),
+            });
+        }
+    }
+}
+
+fn walk_ask_bootstrap(
+    v: &Value,
+    inside_user_query: bool,
+    continuations: &mut Vec<String>,
+    suggestions: &mut Vec<YtAskSuggestion>,
+    free_text: &mut Option<YtAskCommand>,
+) {
+    match v {
+        Value::Array(arr) => {
+            for item in arr {
+                walk_ask_bootstrap(item, inside_user_query, continuations, suggestions, free_text);
+            }
+        }
+        Value::Object(map) => {
+            if !inside_user_query
+                && map.get("request").and_then(Value::as_str) == Some(ASK_PANEL_REQ)
+                && let Some(tok) = map.get("token").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+            {
+                continuations.push(tok.to_owned());
+            }
+            for (k, child) in map {
+                if k == "youChatItemViewModel" {
+                    if let Some(chips) = child.get("chipsData") {
+                        extract_ask_chips(chips, suggestions);
+                    }
+                    if free_text.is_none()
+                        && let Some(cmd) = child.get("sendUserQueryCommand").and_then(extract_ask_command)
+                    {
+                        *free_text = Some(cmd);
+                    }
+                } else if k == "chatInputViewModel"
+                    && free_text.is_none()
+                    && let Some(cmd) = child.get("sendUserQueryCommand").and_then(extract_ask_command)
+                {
+                    *free_text = Some(cmd);
+                }
+                walk_ask_bootstrap(
+                    child,
+                    inside_user_query || k == "sendUserQueryCommand",
+                    continuations,
+                    suggestions,
+                    free_text,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn parse_ask_bootstrap(v: &Value) -> Option<YtAskBootstrap> {
+    let mut panels = Vec::new();
+    collect_ask_panels(v, &mut panels);
+    if panels.is_empty() {
+        return None;
+    }
+    let mut continuations = Vec::new();
+    let mut suggestions = Vec::new();
+    let mut free_text_cmd = None;
+    for panel in panels {
+        walk_ask_bootstrap(panel, false, &mut continuations, &mut suggestions, &mut free_text_cmd);
+    }
+    let panel_continuation = continuations.into_iter().next();
+    if panel_continuation.is_none() && free_text_cmd.is_none() && suggestions.is_empty() {
+        return None;
+    }
+    Some(YtAskBootstrap {
+        panel_continuation,
+        free_text_cmd,
+        suggestions,
+    })
+}
+
+fn collect_ask_item(item: &Value, out: &mut YtAskResponse) {
+    if let Some(text_vm) = item.get("youChatTextMessageViewModel")
+        && let Some(txt) = text_vm.get("text").and_then(non_empty_text)
+    {
+        out.messages.push(txt);
+    }
+    if let Some(chat_vm) = item.get("youChatItemViewModel") {
+        if let Some(chips) = chat_vm.get("chipsData") {
+            extract_ask_chips(chips, &mut out.suggestions);
+        } else if let Some(txt) = chat_vm.get("text").and_then(non_empty_text) {
+            out.messages.push(txt);
+        }
+        if out.free_text_cmd.is_none()
+            && let Some(cmd) = chat_vm.get("sendUserQueryCommand").and_then(extract_ask_command)
+        {
+            out.free_text_cmd = Some(cmd);
+        }
+    }
+    if let Some(input_vm) = item.get("chatInputViewModel")
+        && out.free_text_cmd.is_none()
+        && let Some(cmd) = input_vm.get("sendUserQueryCommand").and_then(extract_ask_command)
+    {
+        out.free_text_cmd = Some(cmd);
+    }
+}
+
+fn walk_ask_fallback(v: &Value, out: &mut YtAskResponse) {
+    match v {
+        Value::Object(map) => {
+            if map.contains_key("youChatTextMessageViewModel")
+                || map.contains_key("youChatItemViewModel")
+                || map.contains_key("chatInputViewModel")
+            {
+                collect_ask_item(v, out);
+            }
+            for (k, child) in map {
+                if !matches!(k.as_str(), "youChatTextMessageViewModel" | "youChatItemViewModel" | "chatInputViewModel") {
+                    walk_ask_fallback(child, out);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                walk_ask_fallback(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn parse_ask_panel_response(frames: &[Value]) -> YtAskResponse {
+    let mut out = YtAskResponse::default();
+    let mut saw_structured = false;
+    for root in frames {
+        let responses: Vec<&Value> = match root {
+            Value::Array(arr) => arr.iter().collect(),
+            Value::Object(_) => vec![root],
+            _ => continue,
+        };
+        for resp in responses {
+            if let Some(cmds) = resp.get("onResponseReceivedCommands").and_then(Value::as_array) {
+                saw_structured = true;
+                for cmd in cmds {
+                    if let Some(items) = cmd
+                        .get("appendContinuationItemsAction")
+                        .and_then(|a| a.get("continuationItems"))
+                        .and_then(Value::as_array)
+                    {
+                        for item in items {
+                            collect_ask_item(item, &mut out);
+                        }
+                    }
+                }
+            }
+            if let Some(ops) = resp
+                .get("onResponseReceivedCommand")
+                .and_then(|c| c.get("listMutationCommand"))
+                .and_then(|m| m.get("operations"))
+                .and_then(|o| o.get("operations"))
+                .and_then(Value::as_array)
+            {
+                saw_structured = true;
+                for op in ops {
+                    if let Some(items) = op
+                        .get("insertItemSectionContent")
+                        .and_then(|s| s.get("contents"))
+                        .and_then(Value::as_array)
+                    {
+                        for item in items {
+                            collect_ask_item(item, &mut out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !saw_structured || (out.messages.is_empty() && out.suggestions.is_empty() && out.free_text_cmd.is_none()) {
+        for root in frames {
+            walk_ask_fallback(root, &mut out);
+        }
+    }
+    out
+}
+
 pub async fn add_to_watch_later(api: &Api, video_id: &str) -> anyhow::Result<()> {
     anyhow::ensure!(api.account().is_some(), crate::tr!("yt-watch-later-sign-in"));
     post(
@@ -850,17 +1347,17 @@ pub async fn caption_tracks(api: &Api, video_id: &str) -> anyhow::Result<YtCapti
     }
 
     if info.tracks.is_empty() {
-        let watch_url = format!("{ORIGIN}/watch?v={video_id}&hl=tr");
+        let watch_url = format!("{ORIGIN}/watch?v={video_id}&hl={}", loc.hl);
         let mut req = http
             .get(&watch_url)
             .header("User-Agent", webmusic::UA)
             .timeout(Duration::from_secs(10));
         if let Some(s) = api.account() {
-            if let Ok(signed) = s.sign(req.try_clone().unwrap_or_else(|| http.get(&watch_url)), ORIGIN) {
+            if let Ok(signed) = s.sign_with_locale(req.try_clone().unwrap_or_else(|| http.get(&watch_url)), ORIGIN, loc.hl, loc.gl) {
                 req = signed;
             }
         } else {
-            req = req.header("Cookie", CONSENT);
+            req = req.header("Cookie", format!("{CONSENT}; PREF=hl={}&gl={}", loc.hl, loc.gl));
         }
         if let Ok(r) = req.send().await && r.status().is_success() {
             if let Ok(html) = r.text().await {
@@ -1918,6 +2415,7 @@ fn parse_watch_next(video_id: &str, v: &Value) -> YtWatchData {
     data.subs = subs;
     data.subscribed = subscribed;
     data.channel_avatar = channel_avatar;
+    data.ask = parse_ask_bootstrap(v);
 
     let mut seen = HashSet::new();
     seen.insert(video_id.to_owned());
@@ -2652,5 +3150,98 @@ mod tests {
             }]
         });
         assert_eq!(parse_my_channel_id(&menu).as_deref(), Some("UCMyChannel1234567890"));
+    }
+
+    #[test]
+    fn ask_bootstrap_and_wire_parsers_handle_youtube_youchat() {
+        let next = json!({
+            "engagementPanels": [{
+                "engagementPanelSectionListRenderer": {
+                    "panelIdentifier": "engagement-panel-youchat",
+                    "content": {
+                        "continuationItemRenderer": {
+                            "continuationEndpoint": {
+                                "continuationCommand": {
+                                    "request": "CONTINUATION_REQUEST_TYPE_GET_PANEL",
+                                    "token": "PANEL_TOKEN_1"
+                                }
+                            }
+                        }
+                    },
+                    "footer": {
+                        "chatInputViewModel": {
+                            "sendUserQueryCommand": {
+                                "innertubeCommand": {
+                                    "clickTrackingParams": "CTP_1",
+                                    "continuationCommand": {
+                                        "request": "CONTINUATION_REQUEST_TYPE_GET_PANEL",
+                                        "token": "QUERY_TOKEN_1"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }]
+        });
+        let wd = parse_watch_next("dQw4w9WgXcQ", &next);
+        let ask = wd.ask.expect("ask bootstrap detected");
+        assert_eq!(ask.panel_continuation.as_deref(), Some("PANEL_TOKEN_1"));
+        assert_eq!(ask.free_text_cmd.as_ref().unwrap().continuation, "QUERY_TOKEN_1");
+        assert_eq!(ask.free_text_cmd.as_ref().unwrap().click_tracking_params.as_deref(), Some("CTP_1"));
+
+        let xssi_json = b")]}'\n{\"onResponseReceivedCommands\":[{\"appendContinuationItemsAction\":{\"continuationItems\":[{\"youChatTextMessageViewModel\":{\"text\":{\"simpleText\":\"Summary at 01:23\"}}},{\"youChatItemViewModel\":{\"chipsData\":{\"chipData\":[{\"text\":{\"content\":\"Key points\"},\"continuation\":\"CHIP_1\"}]}}}]}}]}";
+        let frames = decode_ask_wire_frames(xssi_json).unwrap();
+        let parsed = parse_ask_panel_response(&frames);
+        assert_eq!(parsed.messages, vec!["Summary at 01:23"]);
+        assert_eq!(parsed.suggestions.len(), 1);
+        assert_eq!(parsed.suggestions[0].label, "Key points");
+        assert_eq!(parsed.suggestions[0].continuation, "CHIP_1");
+
+        let mutation = json!({
+            "onResponseReceivedCommand": {
+                "listMutationCommand": {
+                    "operations": {
+                        "operations": [{
+                            "insertItemSectionContent": {
+                                "contents": [{
+                                    "youChatItemViewModel": {
+                                        "text": { "runs": [{ "text": "Hello " }, { "text": "world" }] },
+                                        "sendUserQueryCommand": {
+                                            "innertubeCommand": {
+                                                "clickTrackingParams": "CTP_2",
+                                                "continuationCommand": {
+                                                    "request": "CONTINUATION_REQUEST_TYPE_GET_PANEL",
+                                                    "token": "QUERY_TOKEN_2"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }],
+                                "insertByPositionInSection": {
+                                    "position": "INSERTION_POSITION_LAST",
+                                    "sectionTargetId": "youchat-section"
+                                }
+                            }
+                        }]
+                    }
+                }
+            }
+        });
+        let parsed_mut = parse_ask_panel_response(&[mutation]);
+        assert_eq!(parsed_mut.messages, vec!["Hello world"]);
+        assert_eq!(parsed_mut.free_text_cmd.unwrap().continuation, "QUERY_TOKEN_2");
+
+        let body1 = br#"{"onResponseReceivedCommands":[]}"#;
+        let body2 = br#"{"a":1}"#;
+        let mut lp = Vec::new();
+        lp.extend_from_slice(format!("{}\n", body1.len()).as_bytes());
+        lp.extend_from_slice(body1);
+        lp.extend_from_slice(format!("\n{}\r\n", body2.len()).as_bytes());
+        lp.extend_from_slice(body2);
+        assert_eq!(decode_ask_wire_frames(&lp).unwrap().len(), 2);
+
+        let ndjson = b"{\"a\":1}\n{\"b\":2}\n";
+        assert_eq!(decode_ask_wire_frames(ndjson).unwrap().len(), 2);
     }
 }

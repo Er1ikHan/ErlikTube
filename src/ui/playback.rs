@@ -746,7 +746,7 @@ impl App {
         }
         self.audio.status.wanted_gen.store(self.generation, Ordering::Release);
         let wait_for_video = self.app_mode == super::AppMode::YouTube && !self.yt_state.audio_only;
-        self.video_start_gate = wait_for_video.then_some((self.generation, true));
+        self.video_start_gate = wait_for_video.then_some((self.generation, true, std::time::Instant::now()));
         self.audio.status.video_start_ms.store(from.as_millis() as u64, Ordering::Relaxed);
         self.audio.status.video_wait_gen.store(if wait_for_video { self.generation } else { 0 }, Ordering::Release);
         let shown = carried.clone().unwrap_or_else(|| track.clone());
@@ -1021,7 +1021,14 @@ impl App {
         if effects_on {
             self.transpose = self.transpose.max(crate::audio::tempo::lowest_semitones(self.speed, self.keep_pitch));
         }
-        self.audio.set_speed(if speed_on { self.speed } else { 1.0 });
+        let target_speed = if !speed_on {
+            1.0
+        } else if self.app_mode == super::AppMode::YouTube && self.yt_state.auto_speed {
+            super::youtube::update_auto_speed(self)
+        } else {
+            self.speed
+        };
+        self.audio.set_speed(target_speed);
         self.audio.set_keep_pitch(self.keep_pitch);
         self.audio.set_pitch(if effects_on { self.transpose } else { 0 });
         self.audio.set_reverb(if effects_on { self.reverb } else { 0 }, self.reverb_room);
@@ -1486,7 +1493,7 @@ impl App {
 
     pub(super) fn toggle(&mut self) {
         self.offline_play_pending = None;
-        if let Some((generation, wants_play)) = &mut self.video_start_gate
+        if let Some((generation, wants_play, _)) = &mut self.video_start_gate
             && *generation == self.generation
         {
             *wants_play = !*wants_play;

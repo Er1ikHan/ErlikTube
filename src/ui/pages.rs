@@ -97,6 +97,92 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             }
         }
     }
+    // Seamless early-prefetch infinite scroll across all YouTube feed pages.
+    const YT_PREFETCH_PX: f32 = 1200.0;
+    let remaining = out.content_size.y - (out.state.clamped_offset().y + out.inner_rect.height());
+    match &page {
+        Page::YtHome => {
+            if app.yt_state.home_loading_since.is_some_and(|t| now - t > 20.0) {
+                app.yt_state.home_loading = false;
+                app.yt_state.home_loading_since = None;
+            }
+            if remaining < YT_PREFETCH_PX && !app.yt_state.home_loading
+                && let Some(cont) = app.yt_state.home.as_ref().and_then(|f| f.continuation.clone())
+            {
+                app.yt_state.home_loading = true;
+                app.yt_state.home_loading_since = Some(now);
+                app.backend.request(crate::backend::Req::YtHome {
+                    params: app.yt_state.home_chip.clone(),
+                    continuation: Some(cont),
+                    prev_ids: Vec::new(),
+                });
+            }
+        }
+        Page::YtSubscriptions => {
+            if app.yt_state.subs_loading_since.is_some_and(|t| now - t > 20.0) {
+                app.yt_state.subs_loading = false;
+                app.yt_state.subs_loading_since = None;
+            }
+            if remaining < YT_PREFETCH_PX && !app.yt_state.subs_loading
+                && let Some(cont) = app.yt_state.subscriptions.as_ref().and_then(|f| f.continuation.clone())
+            {
+                app.yt_state.subs_loading = true;
+                app.yt_state.subs_loading_since = Some(now);
+                app.backend.request(crate::backend::Req::YtSubscriptions { continuation: Some(cont) });
+            }
+        }
+        Page::YtLibrary(kind) if *kind != crate::ytweb::YtLibKind::Playlists => {
+            if app.yt_state.lib_loading_since.is_some_and(|t| now - t > 20.0) {
+                app.yt_state.lib_loading = false;
+                app.yt_state.lib_loading_since = None;
+            }
+            if remaining < YT_PREFETCH_PX && !app.yt_state.lib_loading
+                && let Some(cont) = app.yt_state.feed_for(*kind).and_then(|f| f.continuation.clone())
+            {
+                app.yt_state.lib_loading = true;
+                app.yt_state.lib_loading_since = Some(now);
+                app.backend.request(crate::backend::Req::YtLibrary { kind: *kind, continuation: Some(cont) });
+            }
+        }
+        Page::YtSearch(q) => {
+            if app.yt_state.search_loading_since.is_some_and(|t| now - t > 20.0) {
+                app.yt_state.search_loading = false;
+                app.yt_state.search_loading_since = None;
+            }
+            if remaining < YT_PREFETCH_PX && !app.yt_state.search_loading
+                && let Some(cont) = app.yt_state.search_results.as_ref().and_then(|f| f.continuation.clone())
+            {
+                app.yt_state.search_loading = true;
+                app.yt_state.search_loading_since = Some(now);
+                app.backend.request(crate::backend::Req::YtSearch {
+                    query: q.clone(),
+                    filter: app.yt_state.search_filter,
+                    continuation: Some(cont),
+                });
+            }
+        }
+        Page::YtChannel(id) => {
+            if app.yt_state.channel_loading_since.is_some_and(|t| now - t > 20.0) {
+                app.yt_state.channel_loading = false;
+                app.yt_state.channel_loading_since = None;
+            }
+            let tab = app.yt_state.channel_tab;
+            if remaining < YT_PREFETCH_PX && !app.yt_state.channel_loading
+                && let Some(cont) = app.yt_state.channel.as_ref()
+                    .filter(|c| c.id == *id && c.tab == tab)
+                    .and_then(|c| c.continuation.clone())
+            {
+                app.yt_state.channel_loading = true;
+                app.yt_state.channel_loading_since = Some(now);
+                app.backend.request(crate::backend::Req::YtChannel {
+                    id: id.clone(),
+                    tab,
+                    continuation: Some(cont),
+                });
+            }
+        }
+        _ => {}
+    }
 }
 
 /// What every song row needs from the app, gathered once per frame.

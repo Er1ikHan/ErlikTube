@@ -13,6 +13,7 @@ use super::queue::Repeat;
 use crate::theme::{self, icon};
 use crate::ytm::SongRating;
 use crate::ytweb::{
+    YtAskBootstrap, YtAskCommand, YtAskMessage, YtAskSuggestion,
     YtCaptionCue, YtCaptionTrack, YtChannelItem, YtChannelPage, YtChannelTab, YtChapter,
     YtFeedPage, YtLibKind, YtPlaylistItem, YtSearchFilter, YtSearchPage, YtTranslationLang,
     YtVideo, YtWatchData,
@@ -127,10 +128,12 @@ pub struct YtState {
     pub shorts_hidden: bool,
     pub home: Option<YtFeedPage>,
     pub home_loading: bool,
+    pub home_loading_since: Option<f64>,
     pub home_error: Option<String>,
 
     pub subscriptions: Option<YtFeedPage>,
     pub subs_loading: bool,
+    pub subs_loading_since: Option<f64>,
     pub subs_error: Option<String>,
     pub subs_channels_expanded: bool,
 
@@ -139,18 +142,21 @@ pub struct YtState {
     pub lib_liked: Option<YtFeedPage>,
     pub lib_playlists: Option<Vec<YtPlaylistItem>>,
     pub lib_loading: bool,
+    pub lib_loading_since: Option<f64>,
     pub lib_error: Option<String>,
 
     pub search_query: String,
     pub search_filter: YtSearchFilter,
     pub search_results: Option<YtSearchPage>,
     pub search_loading: bool,
+    pub search_loading_since: Option<f64>,
     pub search_error: Option<String>,
 
     pub channel_id: String,
     pub channel_tab: YtChannelTab,
     pub channel: Option<YtChannelPage>,
     pub channel_loading: bool,
+    pub channel_loading_since: Option<f64>,
     pub channel_error: Option<String>,
     pub my_channel_id: Option<String>,
     pub open_my_channel_pending: bool,
@@ -197,6 +203,24 @@ pub struct YtState {
     pub cc_loading: bool,
     pub cc_ai_status: Option<String>,
     pub watch_progress: WatchProgress,
+
+    // Playback AI Auto Speed (YouTube Premium smart pacing)
+    pub auto_speed: bool,
+    pub auto_speed_effective: f32,
+    pub auto_speed_last_update: Option<std::time::Instant>,
+    pub auto_speed_cues_requested: String,
+
+    // Built-in YouTube "Ask" (Gemini) conversation panel
+    pub ask_video_id: String,
+    pub ask_open: bool,
+    pub ask_loading: bool,
+    pub ask_error: Option<String>,
+    pub ask_bootstrapped: bool,
+    pub ask_input: String,
+    pub ask_messages: Vec<YtAskMessage>,
+    pub ask_suggestions: Vec<YtAskSuggestion>,
+    pub ask_free_text_cmd: Option<YtAskCommand>,
+    pub ask_panel_cont: Option<String>,
 }
 
 impl Default for YtState {
@@ -206,9 +230,11 @@ impl Default for YtState {
             shorts_hidden: false,
             home: None,
             home_loading: false,
+            home_loading_since: None,
             home_error: None,
             subscriptions: None,
             subs_loading: false,
+            subs_loading_since: None,
             subs_error: None,
             subs_channels_expanded: false,
             lib_history: None,
@@ -216,16 +242,19 @@ impl Default for YtState {
             lib_liked: None,
             lib_playlists: None,
             lib_loading: false,
+            lib_loading_since: None,
             lib_error: None,
             search_query: String::new(),
             search_filter: YtSearchFilter::default(),
             search_results: None,
             search_loading: false,
+            search_loading_since: None,
             search_error: None,
             channel_id: String::new(),
             channel_tab: YtChannelTab::Videos,
             channel: None,
             channel_loading: false,
+            channel_loading_since: None,
             channel_error: None,
             my_channel_id: None,
             open_my_channel_pending: false,
@@ -263,11 +292,50 @@ impl Default for YtState {
             cc_loading: false,
             cc_ai_status: None,
             watch_progress: WatchProgress::default(),
+            auto_speed: false,
+            auto_speed_effective: 1.0,
+            auto_speed_last_update: None,
+            auto_speed_cues_requested: String::new(),
+            ask_video_id: String::new(),
+            ask_open: false,
+            ask_loading: false,
+            ask_error: None,
+            ask_bootstrapped: false,
+            ask_input: String::new(),
+            ask_messages: Vec::new(),
+            ask_suggestions: Vec::new(),
+            ask_free_text_cmd: None,
+            ask_panel_cont: None,
         }
     }
 }
 
 impl YtState {
+    pub fn reset_ask_for(&mut self, video_id: &str, bootstrap: Option<&YtAskBootstrap>) {
+        if self.ask_video_id != video_id {
+            self.ask_video_id = video_id.to_owned();
+            self.ask_open = false;
+            self.ask_loading = false;
+            self.ask_error = None;
+            self.ask_bootstrapped = false;
+            self.ask_input.clear();
+            self.ask_messages.clear();
+            self.ask_suggestions.clear();
+            self.ask_free_text_cmd = None;
+            self.ask_panel_cont = None;
+        }
+        if let Some(b) = bootstrap {
+            if self.ask_panel_cont.is_none() {
+                self.ask_panel_cont = b.panel_continuation.clone();
+            }
+            if self.ask_free_text_cmd.is_none() {
+                self.ask_free_text_cmd = b.free_text_cmd.clone();
+            }
+            if self.ask_suggestions.is_empty() && !b.suggestions.is_empty() {
+                self.ask_suggestions = b.suggestions.clone();
+            }
+        }
+    }
     pub fn load(get: &impl Fn(&str) -> Option<String>) -> Self {
         let mut s = Self::default();
         if let Some(v) = get("yt_theater_mode") {
@@ -849,9 +917,260 @@ pub(super) fn cc_menu_button(app: &mut App, ui: &mut Ui, _pop_id: egui::Id) -> b
     open
 }
 
-// ------------------------------------------------------------------ Keyboard Shortcuts
+// ------------------------------------------------------------------ Miniplayer, Speed & Shortcuts
 
-const YT_SPEEDS: [f32; 8] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+/// Toggle between YouTube Watch/Shorts view and the in-app bottom-right floating miniplayer
+/// without refreshing cached feeds.
+pub(super) fn toggle_yt_miniplayer(app: &mut App) {
+    if matches!(app.page, Page::YtWatch(_) | Page::YtShorts(_)) {
+        let target = app
+            .back
+            .iter()
+            .rev()
+            .find(|p| matches!(p, Page::YtHome | Page::YtSubscriptions | Page::YtLibrary(_) | Page::YtSearch(_) | Page::YtChannel(_)))
+            .cloned()
+            .unwrap_or(Page::YtHome);
+        app.go(target);
+    } else if app.show_yt_miniplayer()
+        && let Some(id) = app.current_id().map(str::to_owned)
+    {
+        app.go(Page::YtWatch(id));
+    }
+}
+
+pub(super) fn format_speed_label(speed: f32) -> String {
+    let rounded = (speed * 20.0).round() / 20.0;
+    if (rounded - 1.0).abs() < 0.005 {
+        "1x".to_owned()
+    } else {
+        let s = format!("{rounded:.2}");
+        format!("{}x", s.trim_end_matches('0').trim_end_matches('.'))
+    }
+}
+
+/// Deterministic speech-pacing calculation for YouTube Premium AI Auto Speed.
+/// Speeds up during long pauses or slow speech and drops back to `base_speed`
+/// during dense/fast dialogue.
+pub(super) fn compute_auto_speed(
+    base_speed: f32,
+    pos_ms: u64,
+    cues: &[YtCaptionCue],
+    audio_level: f32,
+    prev_effective: f32,
+) -> f32 {
+    use crate::audio::tempo::{YT_MAX_SPEED, YT_MIN_SPEED};
+    let base = base_speed.clamp(YT_MIN_SPEED, YT_MAX_SPEED);
+    let target = if !cues.is_empty() {
+        let win_start = pos_ms.saturating_sub(1500);
+        let win_end = pos_ms.saturating_add(3500);
+        let mut chars = 0usize;
+        let mut in_cue = false;
+        let mut next_gap_ms = u64::MAX;
+        for c in cues {
+            if c.end_ms >= pos_ms && c.start_ms <= pos_ms {
+                in_cue = true;
+            }
+            if c.start_ms > pos_ms {
+                next_gap_ms = next_gap_ms.min(c.start_ms - pos_ms);
+            }
+            if c.end_ms >= win_start && c.start_ms <= win_end {
+                chars += c.text.chars().count();
+            }
+        }
+        let cps = chars as f32 / 5.0;
+        if !in_cue && next_gap_ms >= 2000 && audio_level < 0.08 {
+            (base * 1.65).clamp(1.25, 2.25)
+        } else if cps < 9.0 {
+            (base * 1.30).clamp(1.10, 2.0)
+        } else if cps < 17.0 {
+            (base * 1.10).clamp(base, 1.75)
+        } else {
+            base
+        }
+    } else if audio_level < 0.04 {
+        (base * 1.45).clamp(1.15, 2.0)
+    } else {
+        base
+    };
+    let smoothed = prev_effective + (target - prev_effective) * 0.18;
+    let snapped = (smoothed * 20.0).round() / 20.0;
+    snapped.clamp(YT_MIN_SPEED, YT_MAX_SPEED)
+}
+
+/// Update and return the smoothed effective playback speed while AI Auto Speed is enabled.
+/// Quietly fetches caption cues in the background (without enabling CC display) so pacing
+/// follows transcript density whenever available.
+pub(super) fn update_auto_speed(app: &mut App) -> f32 {
+    if !app.yt_state.auto_speed {
+        return app.speed;
+    }
+    if let Some(vid) = app.current_id().map(str::to_owned)
+        && app.yt_state.cc_video_id == vid
+        && app.yt_state.cc_cues.is_empty()
+        && !app.yt_state.cc_tracks.is_empty()
+        && app.yt_state.auto_speed_cues_requested != vid
+    {
+        app.yt_state.auto_speed_cues_requested = vid.clone();
+        if let Some(track) = app
+            .yt_state
+            .cc_tracks
+            .iter()
+            .find(|t| !t.is_auto)
+            .or_else(|| app.yt_state.cc_tracks.first())
+            .cloned()
+        {
+            app.yt_state.cc_active_vss = Some(track.vss_id.clone());
+            app.yt_state.cc_active_tlang = None;
+            app.backend.request(Req::YtCaptionCues {
+                video_id: vid,
+                vss_id: track.vss_id,
+                base_url: track.base_url,
+                tlang: None,
+            });
+        }
+    }
+
+    let due = app
+        .yt_state
+        .auto_speed_last_update
+        .is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
+    if due && app.playing() {
+        app.yt_state.auto_speed_last_update = Some(std::time::Instant::now());
+        let pos_ms = app.current_at().as_millis() as u64;
+        let cues = if app.current_id() == Some(app.yt_state.cc_video_id.as_str()) {
+            app.yt_state.cc_cues.as_slice()
+        } else {
+            &[]
+        };
+        let level = app.audio.status.level();
+        app.yt_state.auto_speed_effective = compute_auto_speed(
+            app.speed,
+            pos_ms,
+            cues,
+            level,
+            app.yt_state.auto_speed_effective,
+        );
+    }
+    app.yt_state.auto_speed_effective
+}
+
+/// YouTube-style fine-grained playback speed popup button (`0.25x`–`4.0x` in `0.05x` steps)
+/// with YouTube Premium AI Auto Speed toggle. Used in both Watch player and fullscreen overlay.
+pub(super) fn speed_menu_button(app: &mut App, ui: &mut Ui, _pop_id: egui::Id) -> bool {
+    use crate::audio::tempo::{YT_MAX_SPEED, YT_MIN_SPEED};
+    let auto_on = app.yt_state.auto_speed;
+    let shown_speed = if auto_on { app.yt_state.auto_speed_effective } else { app.speed };
+    let sp_lbl = if auto_on {
+        crate::tr!("yt-auto-speed-badge", speed = format_speed_label(shown_speed))
+    } else {
+        format_speed_label(shown_speed)
+    };
+    let fill = if auto_on {
+        Color32::from_rgba_unmultiplied(255, 48, 72, 185)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+    };
+    let s_btn = ui
+        .add(
+            egui::Button::new(RichText::new(sp_lbl).font(theme::semibold(11.5)).color(Color32::WHITE))
+                .fill(fill)
+                .corner_radius(CornerRadius::same(6)),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(crate::tr!("yt-playback-speed"));
+
+    let mut s_open = false;
+    widgets::menu_popup(&s_btn)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .align(egui::RectAlign::TOP_END)
+        .show(|ui| {
+            s_open = true;
+            widgets::menu_body(ui, 272.0);
+
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.label(RichText::new(crate::tr!("yt-playback-speed-title")).font(theme::semibold(13.0)).color(theme::text()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(6.0);
+                    if widgets::chip(ui, "1x", (app.speed - 1.0).abs() < 0.01 && !app.yt_state.auto_speed).clicked() {
+                        app.yt_state.auto_speed = false;
+                        app.speed = 1.0;
+                    }
+                    if ui.small_button("+").on_hover_text("+0.05x").clicked() {
+                        app.yt_state.auto_speed = false;
+                        app.speed = ((app.speed + 0.05).clamp(YT_MIN_SPEED, YT_MAX_SPEED) * 20.0).round() / 20.0;
+                    }
+                    ui.label(
+                        RichText::new(format_speed_label(app.speed))
+                            .font(theme::bold(13.5))
+                            .color(theme::text()),
+                    );
+                    if ui.small_button("−").on_hover_text("−0.05x").clicked() {
+                        app.yt_state.auto_speed = false;
+                        app.speed = ((app.speed - 0.05).clamp(YT_MIN_SPEED, YT_MAX_SPEED) * 20.0).round() / 20.0;
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+            let before = app.speed;
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                let w = (ui.available_width() - 8.0).max(160.0);
+                super::pages::slider_track(
+                    ui,
+                    &mut app.speed,
+                    (YT_MIN_SPEED, YT_MAX_SPEED, 0.05),
+                    Some(1.0),
+                    w,
+                    crate::tr!("yt-playback-speed-title"),
+                );
+            });
+            if (app.speed - before).abs() > 0.001 {
+                app.speed = ((app.speed * 20.0).round() / 20.0).clamp(YT_MIN_SPEED, YT_MAX_SPEED);
+                app.yt_state.auto_speed = false;
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(4.0);
+                for preset in [0.5_f32, 1.0, 1.25, 1.5, 2.0, 3.0] {
+                    let active = !app.yt_state.auto_speed && (app.speed - preset).abs() < 0.01;
+                    if widgets::chip(ui, &format_speed_label(preset), active).clicked() {
+                        app.yt_state.auto_speed = false;
+                        app.speed = preset;
+                    }
+                }
+            });
+
+            widgets::menu_divider(ui);
+            let can_toggle = app.logged_in;
+            ui.add_enabled_ui(can_toggle, |ui| {
+                let is_on = app.yt_state.auto_speed;
+                if widgets::menu_choice(ui, crate::tr!("yt-auto-speed-label"), is_on) {
+                    app.yt_state.auto_speed = !is_on;
+                    app.yt_state.auto_speed_effective = app.speed;
+                    app.yt_state.auto_speed_last_update = None;
+                    app.yt_state.auto_speed_cues_requested.clear();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                let hint = if !app.logged_in {
+                    crate::tr!("yt-auto-speed-sign-in")
+                } else if app.yt_state.auto_speed {
+                    crate::tr!("yt-auto-speed-active-desc")
+                } else if app.yt_premium {
+                    crate::tr!("yt-auto-speed-desc")
+                } else {
+                    crate::tr!("yt-auto-speed-desc")
+                };
+                ui.add(egui::Label::new(RichText::new(hint).font(theme::regular(11.0)).color(theme::text_dim())).wrap());
+            });
+            ui.add_space(4.0);
+        });
+    s_open
+}
 
 pub(super) fn handle_watch_shortcuts(app: &mut App, ui: &Ui) {
     if ui.ctx().egui_wants_keyboard_input() || egui::Popup::is_any_open(ui.ctx()) || app.dialog.is_some() {
@@ -920,13 +1239,11 @@ pub(super) fn handle_watch_shortcuts(app: &mut App, ui: &Ui) {
         }
     }
     if speed_down || speed_up {
-        let idx = YT_SPEEDS
-            .iter()
-            .position(|&s| (s - app.speed).abs() < 0.05)
-            .unwrap_or(3);
-        let next_idx = if speed_up { (idx + 1).min(YT_SPEEDS.len() - 1) } else { idx.saturating_sub(1) };
-        app.speed = YT_SPEEDS[next_idx];
-        app.toast(crate::tr!("yt-speed-toast", speed = app.speed));
+        use crate::audio::tempo::{YT_MAX_SPEED, YT_MIN_SPEED};
+        app.yt_state.auto_speed = false;
+        let delta = if speed_up { 0.25 } else { -0.25 };
+        app.speed = ((app.speed + delta).clamp(YT_MIN_SPEED, YT_MAX_SPEED) * 20.0).round() / 20.0;
+        app.toast(crate::tr!("yt-speed-toast", speed = format_speed_label(app.speed)));
     }
 }
 
@@ -1005,17 +1322,6 @@ pub(super) fn home(app: &mut App, ui: &mut Ui, _now: f64) {
             if split < feed.videos.len() {
                 video_grid(app, ui, &feed.videos[split..]);
             }
-            if let Some(cont) = feed.continuation {
-                ui.add_space(12.0);
-                if load_more_btn(ui, app.yt_state.home_loading) {
-                    app.yt_state.home_loading = true;
-                    app.backend.request(Req::YtHome {
-                        params: app.yt_state.home_chip.clone(),
-                        continuation: Some(cont),
-                        prev_ids: Vec::new(),
-                    });
-                }
-            }
         }
         None if app.yt_state.home_loading => loading_note(ui, crate::tr!("yt-home-loading")),
         None => loading_note(ui, crate::tr!("yt-home-preparing")),
@@ -1058,13 +1364,6 @@ pub(super) fn subscriptions(app: &mut App, ui: &mut Ui, _now: f64) {
             if !f.shorts.is_empty() {
                 ui.add_space(10.0);
                 shorts_shelf(app, ui, &f.shorts);
-            }
-            if let Some(cont) = f.continuation {
-                ui.add_space(12.0);
-                if load_more_btn(ui, app.yt_state.subs_loading) {
-                    app.yt_state.subs_loading = true;
-                    app.backend.request(Req::YtSubscriptions { continuation: Some(cont) });
-                }
             }
         }
         Some(_) => { widgets::note(ui, crate::tr!("yt-subs-no-videos"), theme::regular(14.0), theme::text_dim()); }
@@ -1175,13 +1474,6 @@ pub(super) fn library(app: &mut App, ui: &mut Ui, kind: YtLibKind, _now: f64) {
     match feed {
         Some(f) if !f.videos.is_empty() => {
             video_grid(app, ui, &f.videos);
-            if let Some(cont) = f.continuation {
-                ui.add_space(12.0);
-                if load_more_btn(ui, app.yt_state.lib_loading) {
-                    app.yt_state.lib_loading = true;
-                    app.backend.request(Req::YtLibrary { kind, continuation: Some(cont) });
-                }
-            }
         }
         Some(_) => { widgets::note(ui, crate::tr!("yt-library-section-empty"), theme::regular(14.0), theme::text_dim()); }
         None => loading_note(ui, crate::tr!("yt-library-loading")),
@@ -1238,17 +1530,6 @@ pub(super) fn search(app: &mut App, ui: &mut Ui, query: &str, _now: f64) {
                 video_grid(app, ui, &res.videos);
             } else if res.channels.is_empty() && res.playlists.is_empty() {
                 widgets::note(ui, crate::tr!("nav-no-results"), theme::regular(14.0), theme::text_dim());
-            }
-            if let Some(cont) = res.continuation {
-                ui.add_space(12.0);
-                if load_more_btn(ui, app.yt_state.search_loading) {
-                    app.yt_state.search_loading = true;
-                    app.backend.request(Req::YtSearch {
-                        query: query.to_owned(),
-                        filter: app.yt_state.search_filter,
-                        continuation: Some(cont),
-                    });
-                }
             }
         }
         None => loading_note(ui, crate::tr!("yt-searching")),
@@ -1365,17 +1646,6 @@ pub(super) fn channel(app: &mut App, ui: &mut Ui, id: &str, _now: f64) {
             } else {
                 video_grid(app, ui, &ch.videos);
             }
-            if let Some(cont) = ch.continuation {
-                ui.add_space(12.0);
-                if load_more_btn(ui, app.yt_state.channel_loading) {
-                    app.yt_state.channel_loading = true;
-                    app.backend.request(Req::YtChannel {
-                        id: id.to_owned(),
-                        tab: current_tab,
-                        continuation: Some(cont),
-                    });
-                }
-            }
         }
         None => loading_note(ui, crate::tr!("yt-channel-loading")),
     }
@@ -1482,6 +1752,10 @@ pub(super) fn watch(app: &mut App, ui: &mut Ui, video_id: &str, _now: f64) {
 }
 
 fn watch_right_column(app: &mut App, ui: &mut Ui, wd: Option<&YtWatchData>) {
+    if app.yt_state.ask_open {
+        watch_ask_panel(app, ui);
+        ui.add_space(14.0);
+    }
     watch_queue_panel(app, ui);
     ui.add_space(14.0);
     watch_related(app, ui, wd);
@@ -1771,6 +2045,9 @@ fn watch_player(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatchD
             if ov_icon_btn(ui, "theater", icon::MAXIMIZE_2, 15.5, if theater { crate::tr!("yt-default-view") } else { crate::tr!("yt-theater-mode") }, theater) {
                 app.yt_state.theater_mode = !app.yt_state.theater_mode;
             }
+            if ov_icon_btn(ui, "mini", icon::SHRINK, 15.5, crate::tr!("yt-miniplayer-shortcut"), false) {
+                toggle_yt_miniplayer(app);
+            }
             if ov_icon_btn(ui, "pip", icon::PICTURE_IN_PICTURE, 16.0, if app.pip_popup_open { crate::tr!("yt-close-pip") } else { crate::tr!("yt-popout-pip") }, app.pip_popup_open) {
                 app.pip_popup_open = !app.pip_popup_open;
             }
@@ -1806,24 +2083,7 @@ fn watch_player(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatchD
             });
             ui.ctx().data_mut(|d| d.insert_temp(q_pop_id, q_open));
 
-            let sp_lbl = if (app.speed - 1.0).abs() < 0.01 {
-                "1x".to_owned()
-            } else {
-                format!("{:.2}", app.speed).trim_end_matches('0').trim_end_matches('.').to_owned() + "x"
-            };
-            let s_btn = ui.add(egui::Button::new(RichText::new(sp_lbl).font(theme::semibold(11.5)).color(Color32::WHITE)).fill(Color32::from_rgba_unmultiplied(255, 255, 255, 28)).corner_radius(CornerRadius::same(6)))
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(crate::tr!("yt-playback-speed"));
-            let mut s_open = false;
-            widgets::menu_popup(&s_btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).align(egui::RectAlign::TOP_END).show(|ui| {
-                s_open = true;
-                for s in YT_SPEEDS {
-                    if ui.selectable_label((app.speed - s).abs() < 0.01, format!("{s}x")).clicked() {
-                        app.speed = s;
-                        ui.close();
-                    }
-                }
-            });
+            let s_open = speed_menu_button(app, ui, s_pop_id);
             ui.ctx().data_mut(|d| d.insert_temp(s_pop_id, s_open));
 
             let cc_open = cc_menu_button(app, ui, cc_pop_id);
@@ -1895,6 +2155,26 @@ fn watch_info(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatchDat
         }
         if widgets::pill(ui, crate::tr!("yt-download-mp4"), Some(icon::DOWNLOAD), false).clicked() {
             app.actions.push(Action::YtDownloadVideo(track.clone()));
+        }
+        if app.logged_in && wd.and_then(|d| d.ask.as_ref()).is_some() {
+            if widgets::pill(ui, crate::tr!("yt-ask-gemini"), Some(icon::SPARKLES), app.yt_state.ask_open).clicked() {
+                app.yt_state.reset_ask_for(video_id, wd.and_then(|d| d.ask.as_ref()));
+                app.yt_state.ask_open = !app.yt_state.ask_open;
+                if app.yt_state.ask_open
+                    && !app.yt_state.ask_bootstrapped
+                    && !app.yt_state.ask_loading
+                    && app.yt_state.ask_suggestions.is_empty()
+                    && app.yt_state.ask_free_text_cmd.is_none()
+                    && let Some(cont) = app.yt_state.ask_panel_cont.clone()
+                {
+                    app.yt_state.ask_loading = true;
+                    app.yt_state.ask_error = None;
+                    app.backend.request(Req::YtAskBootstrap {
+                        video_id: video_id.to_owned(),
+                        continuation: cont,
+                    });
+                }
+            }
         }
         if widgets::pill(ui, crate::tr!("ui-share"), Some(icon::COPY), false).clicked() {
             copy_yt_url(app, ui, video_id, None);
@@ -1994,6 +2274,149 @@ fn watch_info(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatchDat
 
 fn chapter_at(chapters: &[YtChapter], secs: u32) -> Option<&YtChapter> {
     chapters.iter().rfind(|c| c.start_secs <= secs)
+}
+
+/// Extract clickable timestamps (`MM:SS` or `H:MM:SS`) from Gemini's answer text.
+pub(super) fn extract_timestamps(text: &str) -> Vec<(String, u32)> {
+    let mut found = Vec::new();
+    for raw in text.split_whitespace() {
+        let tok = raw.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | '.' | ';' | ':' | '!' | '?' | '*' | '`'));
+        if let Some(secs) = crate::ytweb::parse_duration_secs(tok)
+            && !found.iter().any(|(_, s)| *s == secs)
+        {
+            found.push((tok.to_owned(), secs));
+        }
+    }
+    found
+}
+
+fn watch_ask_panel(app: &mut App, ui: &mut Ui) {
+    let video_id = app.yt_state.ask_video_id.clone();
+    egui::Frame::new()
+        .fill(theme::glass(0.06))
+        .stroke(egui::Stroke::new(1.0, theme::glass(0.12)))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().max(180.0));
+            ui.horizontal(|ui| {
+                widgets::icon_at(ui, ui.cursor().min + vec2(8.0, 9.0), icon::SPARKLES, 14.0, theme::RED);
+                ui.add_space(18.0);
+                ui.label(RichText::new(crate::tr!("yt-ask-panel-title")).font(theme::semibold(15.0)).color(theme::text()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ov_icon_btn_dark(ui, icon::X, crate::tr!("ui-close"), false) {
+                        app.yt_state.ask_open = false;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            if let Some(err) = &app.yt_state.ask_error {
+                error_box(ui, err);
+            }
+
+            let messages = app.yt_state.ask_messages.clone();
+            if !messages.is_empty() {
+                egui::ScrollArea::vertical().max_height(260.0).stick_to_bottom(true).id_salt("yt-ask-msgs").show(ui, |ui| {
+                    for msg in &messages {
+                        let fill = if msg.is_user {
+                            Color32::from_rgba_unmultiplied(255, 48, 72, 42)
+                        } else {
+                            theme::glass(0.08)
+                        };
+                        egui::Frame::new()
+                            .fill(fill)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width().max(140.0));
+                                ui.add(egui::Label::new(RichText::new(&msg.text).font(theme::regular(12.5)).color(theme::text())).wrap());
+                                if !msg.is_user {
+                                    let ts = extract_timestamps(&msg.text);
+                                    if !ts.is_empty() {
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (lbl, secs) in ts.into_iter().take(6) {
+                                                if widgets::chip(ui, &lbl, false).clicked() {
+                                                    app.seek_to(Duration::from_secs(secs as u64));
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                            });
+                        ui.add_space(6.0);
+                    }
+                });
+                ui.add_space(4.0);
+            }
+
+            if app.yt_state.ask_loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(crate::tr!("yt-ask-thinking")).font(theme::regular(12.0)).color(theme::text_dim()));
+                });
+                ui.add_space(4.0);
+            }
+
+            let suggestions = app.yt_state.ask_suggestions.clone();
+            if !suggestions.is_empty() {
+                ui.add_enabled_ui(!app.yt_state.ask_loading, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for sug in &suggestions {
+                            if widgets::chip(ui, &sug.label, false).clicked() {
+                                app.yt_state.ask_messages.push(YtAskMessage { is_user: true, text: sug.label.clone() });
+                                app.yt_state.ask_loading = true;
+                                app.yt_state.ask_error = None;
+                                app.backend.request(Req::YtAskChip {
+                                    video_id: video_id.clone(),
+                                    continuation: sug.continuation.clone(),
+                                });
+                            }
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+            }
+
+            let cmd_opt = app.yt_state.ask_free_text_cmd.clone();
+            if let Some(cmd) = cmd_opt {
+                let mut send = false;
+                ui.add_enabled_ui(!app.yt_state.ask_loading, |ui| {
+                    ui.horizontal(|ui| {
+                        let input_w = (ui.available_width() - 62.0).max(100.0);
+                        let resp = ui.add_sized(
+                            vec2(input_w, 28.0),
+                            egui::TextEdit::singleline(&mut app.yt_state.ask_input)
+                                .hint_text(crate::tr!("yt-ask-placeholder")),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            send = true;
+                        }
+                        if ui.button(crate::tr!("yt-ask-send")).clicked() {
+                            send = true;
+                        }
+                    });
+                });
+                if send {
+                    let text = app.yt_state.ask_input.trim().to_owned();
+                    if !text.is_empty() {
+                        app.yt_state.ask_input.clear();
+                        app.yt_state.ask_messages.push(YtAskMessage { is_user: true, text: text.clone() });
+                        app.yt_state.ask_loading = true;
+                        app.yt_state.ask_error = None;
+                        app.backend.request(Req::YtAskMessage {
+                            video_id,
+                            text,
+                            cmd,
+                            player_offset_ms: app.current_at().as_millis() as u64,
+                        });
+                    }
+                }
+            } else if !app.yt_state.ask_loading && messages.is_empty() && suggestions.is_empty() {
+                ui.label(RichText::new(crate::tr!("yt-ask-unavailable")).font(theme::regular(12.0)).color(theme::text_dim()));
+            }
+        });
 }
 
 fn watch_queue_panel(app: &mut App, ui: &mut Ui) {
@@ -3087,18 +3510,6 @@ fn error_box(ui: &mut Ui, err: &str) {
     ui.add_space(8.0);
 }
 
-fn load_more_btn(ui: &mut Ui, loading: bool) -> bool {
-    if loading {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(RichText::new(crate::tr!("yt-loading")).font(theme::regular(13.0)).color(theme::text_dim()));
-        });
-        false
-    } else {
-        widgets::pill(ui, crate::tr!("yt-load-more"), None, false).clicked()
-    }
-}
-
 fn ov_icon_btn(ui: &mut Ui, _id: &str, glyph: char, size: f32, tip: &str, active: bool) -> bool {
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
@@ -3365,5 +3776,35 @@ mod tests {
         let r1 = reloaded.watch_progress.ratio("dQw4w9WgXcQ").expect("saved partial progress");
         assert!((r1 - (90.0 / 212.0)).abs() < 1e-4);
         assert_eq!(reloaded.watch_progress.ratio("9bZkp7q19f0"), Some(1.0));
+    }
+
+    #[test]
+    fn speed_label_and_auto_speed_pacing() {
+        assert_eq!(super::format_speed_label(1.0), "1x");
+        assert_eq!(super::format_speed_label(1.05), "1.05x");
+        assert_eq!(super::format_speed_label(1.50), "1.5x");
+        assert_eq!(super::format_speed_label(3.0), "3x");
+
+        // Long silence gap speeds up playback above base.
+        let fast_gap = super::compute_auto_speed(
+            1.0,
+            1000,
+            &[crate::ytweb::YtCaptionCue { start_ms: 8000, end_ms: 10000, text: "Hello".into() }],
+            0.01,
+            1.0,
+        );
+        assert!(fast_gap > 1.0, "expected speed-up on silence gap, got {fast_gap}");
+
+        // Dense speech stays at base speed.
+        let dense = crate::ytweb::YtCaptionCue {
+            start_ms: 0,
+            end_ms: 5000,
+            text: "This is a very dense and rapid technical explanation with lots of words per second right now".into(),
+        };
+        let at_base = super::compute_auto_speed(1.0, 2000, &[dense], 0.3, 1.0);
+        assert_eq!(at_base, 1.0);
+
+        let ts = super::extract_timestamps("Intro at (01:23), demo [1:02:05] and wrap 05:10.");
+        assert_eq!(ts, vec![("01:23".into(), 83), ("1:02:05".into(), 3725), ("05:10".into(), 310)]);
     }
 }

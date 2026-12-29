@@ -220,6 +220,20 @@ impl Session {
         Ok(req)
     }
 
+    /// Add signed-in headers for `origin` while forcing `PREF` cookie `hl`/`gl` so
+    /// YouTube's signed-in Home feed (`FEwhat_to_watch`) localizes video titles properly.
+    pub fn sign_with_locale(&self, req: reqwest::RequestBuilder, origin: &str, hl: &str, gl: &str) -> anyhow::Result<reqwest::RequestBuilder> {
+        let cookie = cookie_with_pref_locale(&self.cookie, hl, gl);
+        let mut req = req
+            .header("Cookie", cookie)
+            .header("Authorization", self.authorization(origin)?)
+            .header("X-Goog-AuthUser", self.session_index.to_string());
+        if let Some(p) = &self.page_id {
+            req = req.header("X-Goog-PageId", p);
+        }
+        Ok(req)
+    }
+
     /// Google keeps a signed-in session alive by replacing its cookies as it's used
     /// (`__Secure-1PSIDTS`, `SIDCC`, …), and treats a copy that never takes the new
     /// ones as stolen. The session with these `Set-Cookie` headers applied, when they
@@ -645,4 +659,57 @@ mod tests {
         assert!(left.get("auth_cookie").is_none() && left.get("clients").is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn cookie_pref_locale_replaces_or_appends_hl_and_gl() {
+        // Replaces existing hl/gl while preserving unrelated PREF flags and cookies.
+        let replaced = super::cookie_with_pref_locale("SAPISID=k; PREF=f4=4000000&hl=en&gl=US&tz=Europe.Istanbul; SID=x", "tr", "TR");
+        assert_eq!(replaced, "SAPISID=k; PREF=f4=4000000&tz=Europe.Istanbul&hl=tr&gl=TR; SID=x");
+
+        // Adds hl/gl when PREF exists without them.
+        let added = super::cookie_with_pref_locale("PREF=tz=Europe.Istanbul; SAPISID=k", "tr", "TR");
+        assert_eq!(added, "PREF=tz=Europe.Istanbul&hl=tr&gl=TR; SAPISID=k");
+
+        // Appends PREF when absent.
+        let appended = super::cookie_with_pref_locale("SAPISID=k; SID=x", "tr", "TR");
+        assert_eq!(appended, "SAPISID=k; SID=x; PREF=hl=tr&gl=TR");
+    }
+}
+
+/// Return `cookie` with `PREF` updated so `hl=<hl>&gl=<gl>` match the active locale.
+pub(crate) fn cookie_with_pref_locale(cookie: &str, hl: &str, gl: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut found_pref = false;
+    for raw in cookie.split(';') {
+        let kv = raw.trim();
+        if kv.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = kv.split_once('=')
+            && k.trim().eq_ignore_ascii_case("PREF")
+        {
+            found_pref = true;
+            let mut prefs: Vec<String> = v
+                .split('&')
+                .map(str::trim)
+                .filter(|p| {
+                    if p.is_empty() {
+                        return false;
+                    }
+                    let key = p.split_once('=').map_or(*p, |(pk, _)| pk);
+                    !key.eq_ignore_ascii_case("hl") && !key.eq_ignore_ascii_case("gl")
+                })
+                .map(str::to_owned)
+                .collect();
+            prefs.push(format!("hl={hl}"));
+            prefs.push(format!("gl={gl}"));
+            parts.push(format!("PREF={}", prefs.join("&")));
+        } else {
+            parts.push(kv.to_owned());
+        }
+    }
+    if !found_pref {
+        parts.push(format!("PREF=hl={hl}&gl={gl}"));
+    }
+    parts.join("; ")
 }

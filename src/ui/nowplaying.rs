@@ -1855,6 +1855,8 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
     quality_button(app, &mut right, playing_at);
     if app.app_mode == super::AppMode::YouTube {
         right.add_space(4.0);
+        super::youtube::speed_menu_button(app, &mut right, ui.scope_id().with("full-speed"));
+        right.add_space(4.0);
         super::youtube::cc_menu_button(app, &mut right, ui.scope_id().with("full-cc"));
     }
 }

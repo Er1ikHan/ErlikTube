@@ -100,10 +100,10 @@ impl App {
                 MediaControlEvent::Play | MediaControlEvent::Pause if self.jam.guest() => self.toggle(),
                 MediaControlEvent::Play if self.resume_at.is_some() => self.toggle(),
                 MediaControlEvent::Play if self.video_start_gate.is_some() => {
-                    if let Some((_, wants_play)) = &mut self.video_start_gate { *wants_play = true; }
+                    if let Some((_, wants_play, _)) = &mut self.video_start_gate { *wants_play = true; }
                 }
                 MediaControlEvent::Pause | MediaControlEvent::Stop if self.video_start_gate.is_some() => {
-                    if let Some((_, wants_play)) = &mut self.video_start_gate { *wants_play = false; }
+                    if let Some((_, wants_play, _)) = &mut self.video_start_gate { *wants_play = false; }
                 }
                 MediaControlEvent::Play => self.audio.send(AudioCmd::Resume),
                 MediaControlEvent::Pause | MediaControlEvent::Stop => self.audio.send(AudioCmd::Pause),
@@ -153,11 +153,13 @@ impl App {
         for cmd in self.remote.drain() {
             self.on_remote(cmd);
         }
-        if let Some((generation, wants_play)) = self.video_start_gate {
+        if let Some((generation, wants_play, started_at)) = self.video_start_gate {
             if generation != self.generation {
                 self.video_start_gate = None;
             } else {
-                let ready = self.yt_state.audio_only || self.video.as_ref().is_some_and(|(id, player)| {
+                let video_failed = self.yt_state.video_failed_id.as_deref() == self.current_id();
+                let timed_out = started_at.elapsed() >= Duration::from_secs(5);
+                let ready = self.yt_state.audio_only || video_failed || timed_out || self.video.as_ref().is_some_and(|(id, player)| {
                     self.current_id() == Some(id.as_str()) && player.as_ref().is_some_and(|p| p.first_frame_ready())
                 });
                 if wants_play && ready {
@@ -1032,6 +1034,7 @@ impl App {
             Resp::Offline => self.on_offline(None),
             Resp::YtHome { append, refreshed, res } => {
                 self.yt_state.home_loading = false;
+                self.yt_state.home_loading_since = None;
                 match res {
                     Ok(feed) => {
                         if append && let Some(prev) = &mut self.yt_state.home {
@@ -1062,6 +1065,7 @@ impl App {
             }
             Resp::YtSubscriptions { append, res } => {
                 self.yt_state.subs_loading = false;
+                self.yt_state.subs_loading_since = None;
                 match res {
                     Ok(feed) => {
                         if append && let Some(prev) = &mut self.yt_state.subscriptions {
@@ -1091,6 +1095,7 @@ impl App {
             }
             Resp::YtLibrary { kind, append, res } => {
                 self.yt_state.lib_loading = false;
+                self.yt_state.lib_loading_since = None;
                 match res {
                     Ok(feed) => {
                         if append && let Some(prev) = self.yt_state.feed_for_mut(kind) {
@@ -1128,6 +1133,7 @@ impl App {
                     return;
                 }
                 self.yt_state.search_loading = false;
+                self.yt_state.search_loading_since = None;
                 match res {
                     Ok(page) => {
                         if append && let Some(prev) = &mut self.yt_state.search_results {
@@ -1160,6 +1166,7 @@ impl App {
                     return;
                 }
                 self.yt_state.channel_loading = false;
+                self.yt_state.channel_loading_since = None;
                 match res {
                     Ok(mut ch) => {
                         if let Some(sub) = ch.subscribed {
@@ -1212,6 +1219,7 @@ impl App {
                                 if e.track.thumbs.is_empty() { e.track.thumbs = updated.thumbs; }
                             }
                         }
+                        self.yt_state.reset_ask_for(&video_id, data.ask.as_ref());
                         self.yt_state.watch = Some(data);
                         self.yt_state.watch_error = None;
                     }
@@ -1308,6 +1316,33 @@ impl App {
                         None => self.toast(crate::tr!("yt-no-channel-for-account")),
                     }
                 }
+            }
+            Resp::YtAsk { video_id, res } => {
+                if video_id != self.yt_state.ask_video_id {
+                    return;
+                }
+                self.yt_state.ask_loading = false;
+                self.yt_state.ask_bootstrapped = true;
+                match res {
+                    Ok(reply) => {
+                        self.yt_state.ask_error = None;
+                        for msg in reply.messages {
+                            self.yt_state.ask_messages.push(crate::ytweb::YtAskMessage { is_user: false, text: msg });
+                        }
+                        if !reply.suggestions.is_empty() {
+                            self.yt_state.ask_suggestions = reply.suggestions;
+                        }
+                        if reply.free_text_cmd.is_some() {
+                            self.yt_state.ask_free_text_cmd = reply.free_text_cmd;
+                        }
+                    }
+                    Err(e) => {
+                        self.yt_state.ask_error = Some(e);
+                    }
+                }
+            }
+            Resp::Premium(p) => {
+                self.yt_premium = p;
             }
         }
     }
@@ -1626,6 +1661,9 @@ impl App {
         self.account_avatar = None;
         self.yt_state.my_channel_id = None;
         self.yt_state.channel = None;
+        self.yt_state.auto_speed = false;
+        self.yt_state.reset_ask_for("", None);
+        self.yt_premium = false;
         self.sidebar_cache = None;
         self.library = None;
         self.history = None;

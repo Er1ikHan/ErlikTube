@@ -21,11 +21,14 @@ use std::time::Duration;
 
 pub const MIN_SPEED: f32 = 0.5;
 pub const MAX_SPEED: f32 = 2.0;
+/// Extended playback speed range for YouTube Watch mode (0.05x steps).
+pub const YT_MIN_SPEED: f32 = 0.25;
+pub const YT_MAX_SPEED: f32 = 4.0;
 /// Transpose, in semitones either way: an octave.
 pub const MAX_SEMITONES: i32 = 12;
 /// The most the resampler ever shifts by: the top speed without keeping the pitch,
 /// transposed an octave up.
-const MAX_RATIO: f32 = MAX_SPEED * 2.0;
+const MAX_RATIO: f32 = YT_MAX_SPEED * 2.0;
 
 /// The listener's speed and pitch, read by every song's `Tempo`.
 pub struct Speed {
@@ -62,7 +65,7 @@ pub fn lowest_semitones(speed: f32, keep_pitch: bool) -> i32 {
 impl Speed {
     /// Rounded, so a slider's steps land on exactly 1x, which costs nothing.
     pub fn set(&self, speed: f32) {
-        let speed = (speed.clamp(MIN_SPEED, MAX_SPEED) * 1000.0).round() / 1000.0;
+        let speed = (speed.clamp(YT_MIN_SPEED, YT_MAX_SPEED) * 1000.0).round() / 1000.0;
         self.bits.store(speed.to_bits(), Ordering::Relaxed);
     }
 
@@ -97,8 +100,10 @@ impl Speed {
         // The stretch skips over the song past the top speed: each window would come from
         // further on than the last one's end, dropping what's between (a drum hit, even).
         // Fast and transposed down, the tempo wins and the pitch drops only as far as that
-        // allows: none at 2x, five semitones at 1.5x.
-        let resample = resample.max(speed / MAX_SPEED);
+        // allows: none at 2x, five semitones at 1.5x. Above 2x (YouTube extended range),
+        // allow stretching up to `speed` so pitch stays natural.
+        let max_stretch = MAX_SPEED.max(speed);
+        let resample = resample.max(speed / max_stretch);
         (speed / resample, resample)
     }
 }
@@ -199,7 +204,7 @@ impl Kernel {
 }
 
 /// Frames kept before the one going out, for the filter to reach back over.
-const HISTORY: usize = 48;
+const HISTORY: usize = 80;
 const _: () = assert!(HISTORY as f64 > ZEROS / (0.95 / MAX_RATIO as f64) + 1.0, "HISTORY must cover the filter at MAX_RATIO");
 /// Frames read from the song at a time.
 const CHUNK: usize = 256;
@@ -877,5 +882,18 @@ mod tests {
         assert_eq!(pos.load(Ordering::Relaxed), 2000);
         let rest = t.count() as f32 / 2.0 / RATE as f32;
         assert!((rest - 0.8).abs() < 0.03, "{rest}");
+    }
+
+    #[test]
+    fn extended_youtube_speeds_keep_pitch_and_clock() {
+        for at in [0.25_f32, 1.05, 2.5, 4.0] {
+            let secs = 2.0;
+            let (t, _, pos) = tempo_with(sine(440.0, secs), at, true);
+            let out: Vec<f32> = t.collect();
+            let played = out.len() as f32 / 2.0 / RATE as f32;
+            let expect = secs / at;
+            assert!((played - expect).abs() < 0.08, "{at}x: played {played:.3}s, expect {expect:.3}s");
+            assert!(pos.load(Ordering::Relaxed) as f32 >= secs * 1000.0 - 60.0, "{at}x: clock {}", pos.load(Ordering::Relaxed));
+        }
     }
 }
