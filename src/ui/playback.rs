@@ -780,12 +780,19 @@ impl App {
             super::youtube::prepare_captions_for(self, &track.id);
             if !self.yt_state.audio_only {
                 self.yt_state.video_failed_id = None;
+                self.yt_state.video_failed_sources.clear();
+                self.yt_state.video_fallback_video_id = track.id.clone();
                 self.yt_state.available_qualities.clear();
                 self.video = Some((track.id.clone(), None));
                 self.video_frame = None;
                 self.video_content = None;
                 self.glow = None;
-                self.backend.request(Req::VideoStream { video_id: track.id.clone(), max_height: self.video_quality });
+                self.backend.request(Req::VideoStream {
+                    video_id: track.id.clone(),
+                    max_height: self.video_quality,
+                    skip_sources: Vec::new(),
+                    refused_source: None,
+                });
             }
             if matches!(&self.page, super::Page::YtWatch(cur) if cur != &track.id) {
                 self.page = super::Page::YtWatch(track.id.clone());

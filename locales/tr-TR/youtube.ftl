@@ -150,6 +150,7 @@ yt-autoplay-off = Otomatik Oynat: Kapalı
 yt-move-up = Yukarı Taşı
 yt-move-down = Aşağı Taşı
 yt-save-to-watch-later = Daha Sonra İzle'ye Kaydet
+yt-remove-from-watch-later = Daha Sonra İzle'den Kaldır
 yt-save-to-playlist = Oynatma Listesine Kaydet…
 yt-go-to-channel = Kanala Git
 yt-queue-empty-hint = Sıraya video eklemek için videolara sağ tıkla veya + butonunu kullan.
@@ -162,6 +163,8 @@ yt-unlike-video = Beğeniyi kaldır
 yt-watch-later-sign-in = Daha Sonra İzle için Google hesabınızla giriş yapın.
 yt-watch-later-added = Daha Sonra İzle'ye eklendi
 yt-watch-later-error = Daha Sonra İzle hatası: { $error }
+yt-watch-later-removed = Daha Sonra İzle'den kaldırıldı
+yt-watch-later-remove-error = Daha Sonra İzle'den kaldırılamadı: { $error }
 
 # Shorts
 yt-shorts-count = Shorts ({ $count })

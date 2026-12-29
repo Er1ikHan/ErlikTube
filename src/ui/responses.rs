@@ -1301,6 +1301,17 @@ impl App {
                     Err(e) => self.toast(crate::tr!("yt-watch-later-error", error = e.as_str())),
                 }
             }
+            Resp::YtWatchLaterRemoved { video_id, res } => {
+                match res {
+                    Ok(()) => {
+                        if let Some(wl) = &mut self.yt_state.lib_watch_later {
+                            wl.videos.retain(|v| v.id != video_id);
+                        }
+                        self.toast(crate::tr!("yt-watch-later-removed"));
+                    }
+                    Err(e) => self.toast(crate::tr!("yt-watch-later-remove-error", error = e.as_str())),
+                }
+            }
             Resp::YtVideoDownloaded { title, path } => {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or(&title);
                 self.toast(crate::tr!("yt-downloaded-mp4", name = name));

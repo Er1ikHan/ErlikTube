@@ -345,17 +345,29 @@ fn hls_segments(media: &str) -> (Vec<(f64, String)>, f64) {
     (out, at)
 }
 
-/// A video's H.264 in fragmented MP4, the only video this app decodes.
+/// Which client resolved a video stream, used for 403/failure fallback ordering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VideoSource {
+    VisionOs,
+    WebSignedIn,
+    IosProducer,
+    VisionOsFresh,
+    AndroidVr,
+    YtDlp,
+}
+
+/// A video's H.264/VP9/AV1 in fragmented MP4.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VideoStream {
     pub url: String,
     /// User agent of the client that resolved this URL.
     pub user_agent: &'static str,
+    pub source: VideoSource,
     pub width: u32,
     pub height: u32,
     /// Last byte of the header.
     pub init_end: u64,
-    /// First and last byte of the fragment index.
+    /// First and last byte of the fragment index (`(0, 0)` means discover `sidx` from header).
     pub index: (u64, u64),
     pub size: u64,
     /// Distinct supported heights offered by this video, descending (e.g. `[2160, 1440, 1080, 720, 480, 360]`).
@@ -378,17 +390,19 @@ fn codec_rank_for_height(mime: &str, allow_av1: bool, allow_vp9: bool) -> Option
     }
 }
 
-/// The best of `formats` at most `max_height` tall (0 = uncapped), supporting H.264 plus
-/// hardware/WMF AV1 & VP9 for 2K/4K/8K playback when available.
-fn pick_video_with_codecs(formats: &[Value], max_height: u64, allow_av1: bool, allow_vp9: bool) -> Option<VideoStream> {
-    let range = |v: &Value| Some((v["start"].as_str()?.parse().ok()?, v["end"].as_str()?.parse().ok()?));
+/// Pick the best MP4 video format object (allowing either direct `url` or `signatureCipher`),
+/// returning the format JSON along with distinct available heights descending.
+pub(crate) fn pick_video_value(formats: &[Value], max_height: u64, allow_av1: bool, allow_vp9: bool) -> Option<(&Value, Vec<u32>)> {
+    let range = |v: &Value| Some((v["start"].as_str()?.parse::<u64>().ok()?, v["end"].as_str()?.parse::<u64>().ok()?));
     let usable: Vec<(&Value, u32, (u8, u8))> = formats
         .iter()
         .filter_map(|f| {
             let mime = f["mimeType"].as_str()?;
             let ranks = codec_rank_for_height(mime, allow_av1, allow_vp9)?;
             let h = f["height"].as_u64()? as u32;
-            let _ = f["url"].as_str()?;
+            if !f["url"].is_string() && !f["signatureCipher"].is_string() {
+                return None;
+            }
             let _ = range(&f["initRange"])?;
             let _ = range(&f["indexRange"])?;
             Some((f, h, ranks))
@@ -408,11 +422,21 @@ fn pick_video_with_codecs(formats: &[Value], max_height: u64, allow_av1: bool, a
             let crank = if *h <= 1080 { ranks.0 } else { ranks.1 };
             (*h as u64, crank, std::cmp::Reverse(f["fps"].as_u64()))
         })?;
+    Some((chosen, available_heights))
+}
+
+/// The best of `formats` at most `max_height` tall (0 = uncapped), supporting H.264 plus
+/// hardware/WMF AV1 & VP9 for 2K/4K/8K playback when available.
+fn pick_video_with_codecs(formats: &[Value], max_height: u64, allow_av1: bool, allow_vp9: bool) -> Option<VideoStream> {
+    let range = |v: &Value| Some((v["start"].as_str()?.parse().ok()?, v["end"].as_str()?.parse().ok()?));
+    let direct: Vec<Value> = formats.iter().filter(|f| f["url"].is_string()).cloned().collect();
+    let (chosen, available_heights) = pick_video_value(&direct, max_height, allow_av1, allow_vp9)?;
     let (_, init_end) = range(&chosen["initRange"])?;
     let size = chosen["contentLength"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
     Some(VideoStream {
         url: chosen["url"].as_str()?.to_owned(),
         user_agent: UA,
+        source: VideoSource::VisionOs,
         width: chosen["width"].as_u64()? as u32,
         height: chosen["height"].as_u64()? as u32,
         init_end,
@@ -426,21 +450,28 @@ fn pick_video(formats: &[Value], max_height: u64) -> Option<VideoStream> {
     pick_video_with_codecs(formats, max_height, crate::video::supports_av1(), crate::video::supports_vp9())
 }
 
+pub async fn video_stream_from(http: &reqwest::Client, video_id: &str, visitor_data: &str, max_height: u64, source: VideoSource) -> anyhow::Result<VideoStream> {
+    let client = match source {
+        VideoSource::VisionOs | VideoSource::VisionOsFresh => &VISIONOS,
+        VideoSource::IosProducer => &IOS_PRODUCER,
+        VideoSource::AndroidVr => &ANDROID_VR,
+        VideoSource::WebSignedIn | VideoSource::YtDlp => anyhow::bail!("{source:?} is not an innertube video client"),
+    };
+    let resp = player_with(http, video_id, visitor_data, client).await?;
+    let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut stream = pick_video(formats, max_height)
+        .ok_or_else(|| anyhow::anyhow!("no supported MP4 video in {} player response", client.name))?;
+    stream.user_agent = client.ua;
+    stream.source = source;
+    Ok(stream)
+}
+
 pub async fn video_stream(http: &reqwest::Client, video_id: &str, visitor_data: &str, max_height: u64) -> anyhow::Result<VideoStream> {
     let mut last_err = None;
-    for client in [&VISIONOS, &IOS_PRODUCER, &ANDROID_VR] {
-        match player_with(http, video_id, visitor_data, client).await {
-            Ok(resp) => {
-                let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
-                if let Some(mut stream) = pick_video(formats, max_height) {
-                    stream.user_agent = client.ua;
-                    return Ok(stream);
-                }
-                last_err = Some(anyhow::anyhow!("no supported MP4 video in {} player response", client.name));
-            }
-            Err(e) => {
-                last_err = Some(e);
-            }
+    for source in [VideoSource::VisionOs, VideoSource::IosProducer, VideoSource::AndroidVr] {
+        match video_stream_from(http, video_id, visitor_data, max_height, source).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no supported video stream available")))
@@ -707,5 +738,32 @@ mod tests {
         assert_eq!((opus.url.as_str(), opus.size, opus.opus), ("https://a/251", 2_200_000, true));
         let aac = pick_audio(&resp, "seTbuUPzwFw", Want::Aac, "iOS Producer").unwrap();
         assert_eq!((aac.url.as_str(), aac.size, aac.opus), ("https://a/139", 1_126_625, false));
+    }
+
+    #[test]
+    fn pick_video_value_selects_signature_cipher_format() {
+        let formats = [
+            json!({
+                "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                "width": 1920,
+                "height": 1080,
+                "fps": 60,
+                "signatureCipher": "s=abc&sp=sig&url=https://example.com/1080",
+                "initRange": {"start": "0", "end": "700"},
+                "indexRange": {"start": "701", "end": "1200"}
+            }),
+            json!({
+                "mimeType": "video/mp4; codecs=\"av01.0.12M.08\"",
+                "width": 3840,
+                "height": 2160,
+                "fps": 60,
+                "signatureCipher": "s=def&sp=sig&url=https://example.com/2160",
+                "initRange": {"start": "0", "end": "700"},
+                "indexRange": {"start": "701", "end": "1200"}
+            }),
+        ];
+        let (picked, heights) = pick_video_value(&formats, 2160, true, false).unwrap();
+        assert_eq!(picked["height"].as_u64(), Some(2160));
+        assert_eq!(heights, vec![2160, 1080]);
     }
 }

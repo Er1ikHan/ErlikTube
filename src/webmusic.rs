@@ -426,21 +426,7 @@ impl Session {
         feed_of(&self.player(http, video_id, player.sts).await?)
     }
 
-    /// The stream `pick_format` takes for `want`.
-    pub async fn audio_stream(&self, http: &reqwest::Client, solver: &Solver, video_id: &str, want: Want) -> anyhow::Result<Audio> {
-        let player = solver.player(http).await?;
-        let resp = self.player(http, video_id, player.sts).await?;
-        if let Some(feed) = feed_of(&resp)? {
-            return Ok(Audio::Feed(feed));
-        }
-        let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
-        let f = pick_format(formats, want).ok_or_else(|| anyhow::anyhow!("no audio stream in web player response"))?;
-        log::info!("web music: {video_id} itag {} ({} kbps)", f["itag"], f["bitrate"].as_u64().unwrap_or(0) / 1000);
-        let size = f["contentLength"].as_str().and_then(|s| s.parse().ok()).ok_or_else(|| anyhow::anyhow!("unknown stream size"))?;
-        let duration_ms = f["approxDurationMs"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0);
-        let loudness_db = crate::innertube::loudness(&resp, f);
-
-        // Either a plain URL, or `signatureCipher` = s=<challenge>&sp=<param>&url=<url>.
+    async fn solve_format_url(solver: &Solver, player: &crate::jsc::Player, f: &Value) -> anyhow::Result<String> {
         let (raw, cipher) = match f["url"].as_str() {
             Some(u) => (u.to_owned(), None),
             None => {
@@ -455,7 +441,7 @@ impl Session {
         let mut url = Url::parse(&raw)?;
         let mut pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
         let n = pairs.iter().find(|(k, _)| k == "n").map(|(_, v)| v.clone());
-        let (n_out, sig_out) = solver.solve(&player, n, cipher.as_ref().map(|(s, _)| s.clone())).await?;
+        let (n_out, sig_out) = solver.solve(player, n, cipher.as_ref().map(|(s, _)| s.clone())).await?;
         if let Some(n) = n_out {
             pairs.iter_mut().filter(|(k, _)| k == "n").for_each(|(_, v)| *v = n.clone());
         }
@@ -463,7 +449,72 @@ impl Session {
             pairs.push((sp, sig));
         }
         url.query_pairs_mut().clear().extend_pairs(pairs);
-        Ok(Audio::YouTube(Stream { url: url.into(), size, duration_ms, loudness_db, opus: is_opus(f) }))
+        Ok(url.into())
+    }
+
+    /// Resolve a signed-in WEB YouTube video stream (supports up to 4K/8K, bypassing VisionOS PO-token 403s).
+    pub async fn video_stream(&self, http: &reqwest::Client, solver: &Solver, video_id: &str, max_height: u64) -> anyhow::Result<crate::innertube::VideoStream> {
+        const WEB: &str = "2.20260708.00.00";
+        let player = solver.player(http).await?;
+        let body = json!({
+            "context": {"client": {"clientName": "WEB", "clientVersion": WEB, "hl": ENGLISH.hl, "gl": ENGLISH.gl}},
+            "videoId": video_id,
+            "playbackContext": {"contentPlaybackContext": {"html5Preference": "HTML5_PREF_WANTS", "signatureTimestamp": player.sts}},
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+        });
+        let resp = self.post(http, "https://www.youtube.com", "player", ("1", WEB, UA), body).await?;
+        let status = &resp["playabilityStatus"];
+        if status["status"] != "OK" {
+            return Err(crate::innertube::Refused {
+                status: status["status"].as_str().unwrap_or("UNPLAYABLE").to_owned(),
+                reason: status["reason"].as_str().unwrap_or("no reason given").to_owned(),
+            }
+            .into());
+        }
+        let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let (f, available_heights) = crate::innertube::pick_video_value(
+            formats,
+            max_height,
+            crate::video::supports_av1(),
+            crate::video::supports_vp9(),
+        )
+        .ok_or_else(|| anyhow::anyhow!("no supported MP4 video in signed-in WEB player response"))?;
+        let range = |v: &Value| Some((v["start"].as_str()?.parse::<u64>().ok()?, v["end"].as_str()?.parse::<u64>().ok()?));
+        let (_, init_end) = range(&f["initRange"]).ok_or_else(|| anyhow::anyhow!("missing initRange"))?;
+        let index = range(&f["indexRange"]).ok_or_else(|| anyhow::anyhow!("missing indexRange"))?;
+        let width = f["width"].as_u64().ok_or_else(|| anyhow::anyhow!("missing width"))? as u32;
+        let height = f["height"].as_u64().ok_or_else(|| anyhow::anyhow!("missing height"))? as u32;
+        let size = f["contentLength"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let url = Self::solve_format_url(solver, &player, f).await?;
+        Ok(crate::innertube::VideoStream {
+            url,
+            user_agent: UA,
+            source: crate::innertube::VideoSource::WebSignedIn,
+            width,
+            height,
+            init_end,
+            index,
+            size,
+            available_heights,
+        })
+    }
+
+    /// The stream `pick_format` takes for `want`.
+    pub async fn audio_stream(&self, http: &reqwest::Client, solver: &Solver, video_id: &str, want: Want) -> anyhow::Result<Audio> {
+        let player = solver.player(http).await?;
+        let resp = self.player(http, video_id, player.sts).await?;
+        if let Some(feed) = feed_of(&resp)? {
+            return Ok(Audio::Feed(feed));
+        }
+        let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let f = pick_format(formats, want).ok_or_else(|| anyhow::anyhow!("no audio stream in web player response"))?;
+        log::info!("web music: {video_id} itag {} ({} kbps)", f["itag"], f["bitrate"].as_u64().unwrap_or(0) / 1000);
+        let size = f["contentLength"].as_str().and_then(|s| s.parse().ok()).ok_or_else(|| anyhow::anyhow!("unknown stream size"))?;
+        let duration_ms = f["approxDurationMs"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0);
+        let loudness_db = crate::innertube::loudness(&resp, f);
+        let url = Self::solve_format_url(solver, &player, f).await?;
+        Ok(Audio::YouTube(Stream { url, size, duration_ms, loudness_db, opus: is_opus(f) }))
     }
 }
 

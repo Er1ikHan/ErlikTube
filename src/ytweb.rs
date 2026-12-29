@@ -1302,6 +1302,24 @@ pub async fn add_to_watch_later(api: &Api, video_id: &str) -> anyhow::Result<()>
     Ok(())
 }
 
+pub async fn remove_from_watch_later(api: &Api, video_id: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(api.account().is_some(), crate::tr!("yt-watch-later-sign-in"));
+    post(
+        api,
+        "browse/edit_playlist",
+        json!({
+            "playlistId": "WL",
+            "actions": [{
+                "removedVideoId": video_id,
+                "action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID",
+            }]
+        }),
+        true,
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn caption_tracks(api: &Api, video_id: &str) -> anyhow::Result<YtCaptionsInfo> {
     let loc = api.locale();
     let http = crate::proxy::http();

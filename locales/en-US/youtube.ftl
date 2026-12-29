@@ -150,6 +150,7 @@ yt-autoplay-off = Autoplay: Off
 yt-move-up = Move Up
 yt-move-down = Move Down
 yt-save-to-watch-later = Save to Watch Later
+yt-remove-from-watch-later = Remove from Watch Later
 yt-save-to-playlist = Save to Playlist…
 yt-go-to-channel = Go to Channel
 yt-queue-empty-hint = Right-click videos or use the + button to add them to the queue.
@@ -162,6 +163,8 @@ yt-unlike-video = Remove like
 yt-watch-later-sign-in = Sign in with your Google account for Watch Later.
 yt-watch-later-added = Added to Watch Later
 yt-watch-later-error = Watch Later error: { $error }
+yt-watch-later-removed = Removed from Watch Later
+yt-watch-later-remove-error = Failed to remove from Watch Later: { $error }
 
 # Shorts
 yt-shorts-count = Shorts ({ $count })

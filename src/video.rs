@@ -549,6 +549,7 @@ struct Shared {
     space: Condvar,
     stop: AtomicBool,
     failed: AtomicBool,
+    refused: AtomicBool,
     first_frame_ready: AtomicBool,
 }
 
@@ -557,6 +558,7 @@ pub struct Player {
     shared: Arc<Shared>,
     status: Arc<AudioStatus>,
     height: u32,
+    source: crate::innertube::VideoSource,
 }
 
 /// The clock video aligns with: heard audio (smooth position minus speaker latency).
@@ -572,18 +574,33 @@ fn video_clock(status: &AudioStatus) -> f64 {
 impl Player {
     pub fn start(stream: VideoStream, http: reqwest::Client, status: Arc<AudioStatus>) -> Self {
         let height = stream.height;
+        let source = stream.source;
         let shared = Arc::new(Shared::default());
         let (s, clock) = (shared.clone(), status.clone());
         std::thread::Builder::new()
             .name("video".into())
             .spawn(move || {
                 if let Err(e) = run(&stream, &http, &clock, &s) {
-                    log::warn!("video: {e:#}");
+                    let is_refused = e.downcast_ref::<reqwest::Error>()
+                        .and_then(reqwest::Error::status)
+                        .is_some_and(|st| matches!(st.as_u16(), 403 | 410));
+                    if is_refused {
+                        s.refused.store(true, Ordering::Relaxed);
+                    }
+                    log::warn!("video ({source:?}): {e:#}");
                     s.failed.store(true, Ordering::Relaxed);
                 }
             })
             .expect("a thread for the video");
-        Self { shared, status, height }
+        Self { shared, status, height, source }
+    }
+
+    pub fn source(&self) -> crate::innertube::VideoSource {
+        self.source
+    }
+
+    pub fn refused(&self) -> bool {
+        self.shared.refused.load(Ordering::Relaxed)
     }
 
     /// How tall the stream it plays is: the quality it plays at.
@@ -1341,17 +1358,55 @@ fn spawn_fragment_prefetcher(
     rx
 }
 
+/// Scan top-level MP4 boxes in `buf` to locate `(moov_end, sidx_start, sidx_end)` when
+/// a stream source (like yt-dlp) did not supply explicit `initRange`/`indexRange`.
+fn scan_header_boxes(buf: &[u8]) -> Option<(usize, usize, usize)> {
+    let mut off = 0usize;
+    let mut moov_end = None;
+    let mut sidx_span = None;
+    while off + 8 <= buf.len() {
+        let size32 = be32(buf, off)? as usize;
+        let kind = &buf[off + 4..off + 8];
+        let (size, hdr) = if size32 == 1 {
+            let s64 = be64(buf, off + 8)? as usize;
+            (s64, 16)
+        } else {
+            (size32, 8)
+        };
+        if size < hdr || off.checked_add(size).is_none_or(|end| end > buf.len()) {
+            break;
+        }
+        let end = off + size;
+        if kind == b"moov" {
+            moov_end = Some(end);
+        } else if kind == b"sidx" {
+            sidx_span = Some((off, end));
+            break;
+        }
+        off = end;
+    }
+    let (sidx_start, sidx_end) = sidx_span?;
+    Some((moov_end.unwrap_or(sidx_start), sidx_start, sidx_end))
+}
+
 fn run(stream: &VideoStream, http: &reqwest::Client, status: &AudioStatus, shared: &Shared) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     // One for all of the video's requests: skip any recently stalled host immediately.
     let url = RefCell::new(crate::stream::prefer_healthy_host(stream.url.clone()));
-    // The header and the index after it, in one request.
-    let start = Download { rt: &rt, http, url: &url, user_agent: stream.user_agent, from: 0, to: stream.index.1, resp: None, tries: 0 }.all()?;
-    let head = start.get(..=stream.init_end as usize).ok_or_else(|| anyhow::anyhow!("short header"))?;
-    let index = start.get(stream.index.0 as usize..).ok_or_else(|| anyhow::anyhow!("short index"))?;
+    // The header and the index after it, in one request (or scan the first 64 KiB when unknown).
+    let (start, init_end, index_start, index_end) = if stream.index.1 == 0 {
+        let probe = Download { rt: &rt, http, url: &url, user_agent: stream.user_agent, from: 0, to: 65_535, resp: None, tries: 0 }.all()?;
+        let (m_end, s_start, s_end) = scan_header_boxes(&probe).ok_or_else(|| anyhow::anyhow!("no sidx in video header"))?;
+        (probe, m_end.saturating_sub(1), s_start, s_end - 1)
+    } else {
+        let start = Download { rt: &rt, http, url: &url, user_agent: stream.user_agent, from: 0, to: stream.index.1, resp: None, tries: 0 }.all()?;
+        (start, stream.init_end as usize, stream.index.0 as usize, stream.index.1 as usize)
+    };
+    let head = start.get(..=init_end).ok_or_else(|| anyhow::anyhow!("short header"))?;
+    let index = start.get(index_start..=index_end).ok_or_else(|| anyhow::anyhow!("short index"))?;
     let track = parse_track(find(head, &["moov"]).ok_or_else(|| anyhow::anyhow!("no moov"))?).ok_or_else(|| anyhow::anyhow!("not H.264 in MP4"))?;
-    let fragments = find(index, &["sidx"]).and_then(|s| parse_index(s, stream.index.1 + 1)).filter(|f| !f.is_empty()).ok_or_else(|| anyhow::anyhow!("no index"))?;
-    log::info!("video: {}x{}, {} fragments", stream.width, stream.height, fragments.len());
+    let fragments = find(index, &["sidx"]).and_then(|s| parse_index(s, index_end as u64 + 1)).filter(|f| !f.is_empty()).ok_or_else(|| anyhow::anyhow!("no index"))?;
+    log::info!("video ({:?}): {}x{}, {} fragments", stream.source, stream.width, stream.height, fragments.len());
 
     let mut decoder = VideoDecoder::open(&track, stream.width, stream.height)?;
     let start_frag = fragment_at(&fragments, video_clock(status));
@@ -2299,5 +2354,20 @@ mod tests {
             let dec = super::mf::MfDecoder::new_for_codec(VideoCodec::Vp9, &[], 1280, 720);
             assert!(dec.is_ok(), "VP9 probe true but init failed: {:?}", dec.err());
         }
+    }
+
+    #[test]
+    fn scan_header_boxes_finds_moov_and_sidx_offsets() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&12u32.to_be_bytes());
+        buf.extend_from_slice(b"ftyp");
+        buf.extend_from_slice(b"dash");
+        buf.extend_from_slice(&16u32.to_be_bytes());
+        buf.extend_from_slice(b"moov");
+        buf.extend_from_slice(&[0u8; 8]);
+        buf.extend_from_slice(&20u32.to_be_bytes());
+        buf.extend_from_slice(b"sidx");
+        buf.extend_from_slice(&[0u8; 12]);
+        assert_eq!(super::scan_header_boxes(&buf), Some((28, 28, 48)));
     }
 }

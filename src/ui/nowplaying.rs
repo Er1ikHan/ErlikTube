@@ -2098,12 +2098,25 @@ pub(super) fn set_video_quality(app: &mut App, height: u32) {
     }
     app.video_quality = height;
     app.yt_state.video_failed_id = None;
+    app.yt_state.video_failed_sources.clear();
     if let Some((id, player)) = &mut app.video {
+        app.yt_state.video_fallback_video_id = id.clone();
         *player = None;
-        app.backend.request(crate::backend::Req::VideoStream { video_id: id.clone(), max_height: height });
+        app.backend.request(crate::backend::Req::VideoStream {
+            video_id: id.clone(),
+            max_height: height,
+            skip_sources: Vec::new(),
+            refused_source: None,
+        });
     } else if let Some(track) = app.current().cloned() {
+        app.yt_state.video_fallback_video_id = track.id.clone();
         app.video = Some((track.id.clone(), None));
-        app.backend.request(crate::backend::Req::VideoStream { video_id: track.id, max_height: height });
+        app.backend.request(crate::backend::Req::VideoStream {
+            video_id: track.id,
+            max_height: height,
+            skip_sources: Vec::new(),
+            refused_source: None,
+        });
     }
 }
 
@@ -2131,14 +2144,43 @@ pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::mod
         app.video_frame = None;
         app.video_content = None;
         app.glow = None;
-        app.backend.request(crate::backend::Req::VideoStream { video_id: track.id.clone(), max_height: app.video_quality });
+        app.yt_state.video_failed_sources.clear();
+        app.yt_state.video_fallback_video_id = track.id.clone();
+        app.backend.request(crate::backend::Req::VideoStream {
+            video_id: track.id.clone(),
+            max_height: app.video_quality,
+            skip_sources: Vec::new(),
+            refused_source: None,
+        });
     }
-    // On its way at another quality: the last picture stays up meanwhile.
+    // On its way at another quality or backup source: the last picture stays up meanwhile.
     let Some(player) = app.video.as_ref()?.1.as_ref() else {
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
         return app.video_frame.clone();
     };
     if player.failed() {
+        let failed_src = player.source();
+        let was_refused = player.refused();
+        if app.yt_state.video_fallback_video_id != track.id {
+            app.yt_state.video_fallback_video_id = track.id.clone();
+            app.yt_state.video_failed_sources.clear();
+        }
+        if !app.yt_state.video_failed_sources.contains(&failed_src) {
+            app.yt_state.video_failed_sources.push(failed_src);
+        }
+        if app.yt_state.video_failed_sources.len() < 5 {
+            log::warn!("video {}: {failed_src:?} failed (refused={was_refused}); switching to backup source seamlessly", track.id);
+            app.video = Some((track.id.clone(), None));
+            app.backend.request(crate::backend::Req::VideoStream {
+                video_id: track.id.clone(),
+                max_height: app.video_quality,
+                skip_sources: app.yt_state.video_failed_sources.clone(),
+                refused_source: was_refused.then_some(failed_src),
+            });
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            return app.video_frame.clone();
+        }
+        app.yt_state.video_failed_id = Some(track.id.clone());
         return None;
     }
     if let Some(frame) = player.take_due() {

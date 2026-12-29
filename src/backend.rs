@@ -135,7 +135,12 @@ pub enum Req {
     /// mid-song): played without a lookup, and the video if it won't.
     Play { video_id: String, generation: u64, at: std::time::Duration, report: bool, youtube: bool, song_of: Option<Track>, song: Option<Box<Track>> },
     /// A video's stream, for showing it: the tallest at most `max_height`.
-    VideoStream { video_id: String, max_height: u32 },
+    VideoStream {
+        video_id: String,
+        max_height: u32,
+        skip_sources: Vec<crate::innertube::VideoSource>,
+        refused_source: Option<crate::innertube::VideoSource>,
+    },
     /// A song's music video, for Now playing's Song/Video switch.
     MusicVideo(Track),
     /// The animated cover standing in for a song's cover, if it has one.
@@ -197,6 +202,7 @@ pub enum Req {
     YtCaptionCues { video_id: String, vss_id: String, base_url: String, tlang: Option<String> },
     YtGenerateAiCaptions { video_id: String, start_secs: u32 },
     YtWatchLaterAdd { video_id: String },
+    YtWatchLaterRemove { video_id: String },
     YtDownloadVideo { track: Track, max_height: u32 },
     YtMyChannel,
     YtAskBootstrap { video_id: String, continuation: String },
@@ -273,7 +279,7 @@ impl Req {
             Req::YtWatch { .. } => crate::tr!("yt-req-watch"),
             Req::YtShortsMore { .. } => "YouTube Shorts",
             Req::YtCaptions { .. } | Req::YtCaptionCues { .. } | Req::YtGenerateAiCaptions { .. } => crate::tr!("yt-req-captions"),
-            Req::YtWatchLaterAdd { .. } => crate::tr!("yt-nav-watch-later"),
+            Req::YtWatchLaterAdd { .. } | Req::YtWatchLaterRemove { .. } => crate::tr!("yt-nav-watch-later"),
             Req::YtDownloadVideo { .. } => crate::tr!("yt-req-download-video"),
             Req::YtMyChannel => crate::tr!("yt-nav-your-channel"),
             Req::YtAskBootstrap { .. } | Req::YtAskChip { .. } | Req::YtAskMessage { .. } => crate::tr!("yt-ask-gemini"),
@@ -764,6 +770,7 @@ pub enum Resp {
     YtCaptionCues { video_id: String, vss_id: String, tlang: Option<String>, res: Result<Vec<crate::ytweb::YtCaptionCue>, String> },
     YtAiCaptionsStatus { video_id: String, status: Option<String>, cues: Option<Vec<crate::ytweb::YtCaptionCue>>, done: bool },
     YtWatchLaterAdded { res: Result<(), String> },
+    YtWatchLaterRemoved { video_id: String, res: Result<(), String> },
     YtVideoDownloaded { title: String, path: PathBuf },
     YtMyChannel(Option<String>),
     YtAsk { video_id: String, res: Result<crate::ytweb::YtAskResponse, String> },
@@ -811,6 +818,7 @@ impl Resp {
                 | Resp::YtWatch { .. }
                 | Resp::YtShortsMore { .. }
                 | Resp::YtWatchLaterAdded { .. }
+                | Resp::YtWatchLaterRemoved { .. }
                 | Resp::YtMyChannel(_)
                 | Resp::YtAsk { .. }
                 | Resp::Premium(_)
@@ -1396,6 +1404,8 @@ pub struct Backend {
     /// The visionOS player's file URLs were refused past 1 MiB this session (YouTube
     /// wants a PO token for them on this network): songs play from its HLS segments.
     visionos_hls: Arc<std::sync::atomic::AtomicBool>,
+    /// The visionOS player's video file URLs were refused with HTTP 403/410 this session.
+    visionos_video_refused: Arc<std::sync::atomic::AtomicBool>,
     /// Sources whose stream of a song was refused lately: it reopens from the next one.
     refusals: Arc<Refusals>,
     /// Song versions of music videos looked up this session (`None`: there's none), by
@@ -1435,7 +1445,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), refusals: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), stt_cancel: Default::default(), erlik_lyrics_alive: Default::default(), last_play_youtube: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), visionos_video_refused: Default::default(), refusals: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), stt_cancel: Default::default(), erlik_lyrics_alive: Default::default(), last_play_youtube: Default::default() };
         backend.keep_signed_in();
         backend.start_bridge_probe();
         Ok(backend)
@@ -2153,8 +2163,13 @@ impl Backend {
                         }
                     }
                 },
-                Req::VideoStream { video_id, max_height } => {
-                    let found = async { innertube::video_stream(&self.http(), &video_id, &api.visitor_data(false).await?, max_height.into()).await }.await;
+                Req::VideoStream { video_id, max_height, skip_sources, refused_source } => {
+                    if refused_source == Some(innertube::VideoSource::VisionOs)
+                        && !self.visionos_video_refused.swap(true, Ordering::Relaxed)
+                    {
+                        log::warn!("visionOS video streams are refused here; skipping VisionOs for videos from now on");
+                    }
+                    let found = self.resolve_video_stream(&video_id, max_height.into(), &skip_sources).await;
                     if let Err(e) = &found {
                         log::warn!("video of {video_id}: {e:#}");
                     }
@@ -2524,6 +2539,10 @@ impl Backend {
                 Req::YtWatchLaterAdd { video_id } => {
                     let res = crate::ytweb::add_to_watch_later(api, &video_id).await.map_err(|e| format!("{e:#}"));
                     Resp::YtWatchLaterAdded { res }
+                }
+                Req::YtWatchLaterRemove { video_id } => {
+                    let res = crate::ytweb::remove_from_watch_later(api, &video_id).await.map_err(|e| format!("{e:#}"));
+                    Resp::YtWatchLaterRemoved { video_id, res }
                 }
                 Req::YtDownloadVideo { track, max_height } => {
                     let path = self.download_yt_video_mp4(&track, max_height).await?;
@@ -4168,6 +4187,78 @@ impl Backend {
                 false
             }
         }
+    }
+
+    /// Resolve a playable video stream across multiple clients, skipping VisionOs once it
+    /// starts returning HTTP 403/410 on this session/network.
+    async fn resolve_video_stream(&self, video_id: &str, max_height: u64, skip: &[innertube::VideoSource]) -> anyhow::Result<innertube::VideoStream> {
+        use innertube::VideoSource;
+        let visionos_blocked = self.visionos_video_refused.load(Ordering::Relaxed)
+            || self.visionos_hls.load(Ordering::Relaxed);
+        let order: &[VideoSource] = if visionos_blocked {
+            &[VideoSource::WebSignedIn, VideoSource::IosProducer, VideoSource::VisionOsFresh, VideoSource::AndroidVr, VideoSource::YtDlp]
+        } else {
+            &[VideoSource::VisionOs, VideoSource::WebSignedIn, VideoSource::IosProducer, VideoSource::VisionOsFresh, VideoSource::AndroidVr, VideoSource::YtDlp]
+        };
+        let http = self.http();
+        let mut last_err = None;
+        for &source in order {
+            if skip.contains(&source) {
+                continue;
+            }
+            let res = match source {
+                VideoSource::VisionOs | VideoSource::IosProducer | VideoSource::AndroidVr => async {
+                    let vd = self.api.visitor_data(false).await?;
+                    innertube::video_stream_from(&http, video_id, &vd, max_height, source).await
+                }
+                .await,
+                VideoSource::VisionOsFresh => async {
+                    let vd = self.api.visitor_data(true).await?;
+                    innertube::video_stream_from(&http, video_id, &vd, max_height, source).await
+                }
+                .await,
+                VideoSource::WebSignedIn => async {
+                    let session = self.api.account().ok_or_else(|| anyhow::anyhow!("signed out"))?;
+                    if !self.jsc.ready() {
+                        if !self.is_premium(&session).await {
+                            anyhow::bail!("signed-in WEB fallback waiting on Premium/solver");
+                        }
+                        self.jsc.warm(&http).await?;
+                    }
+                    session.video_stream(&http, &self.jsc, video_id, max_height).await
+                }
+                .await,
+                VideoSource::YtDlp => async {
+                    let session = self.api.account().ok_or_else(|| anyhow::anyhow!("sign in required for yt-dlp video fallback"))?;
+                    let s = ytdlp::resolve(&http, &self.data_dir, &session.cookie, video_id, ytdlp::Format::VideoDash(max_height as u32)).await?;
+                    self.api.keep(&session, s.replaced.iter().map(String::as_str));
+                    let heights = if s.height > 0 { vec![s.height] } else { vec![] };
+                    Ok(innertube::VideoStream {
+                        url: s.url,
+                        user_agent: innertube::UA,
+                        source: VideoSource::YtDlp,
+                        width: s.width,
+                        height: s.height,
+                        init_end: 0,
+                        index: (0, 0),
+                        size: s.size,
+                        available_heights: heights,
+                    })
+                }
+                .await,
+            };
+            match res {
+                Ok(stream) => {
+                    log::info!("video {video_id}: resolved {}p from {:?}", stream.height, stream.source);
+                    return Ok(stream);
+                }
+                Err(e) => {
+                    log::debug!("video {video_id}: {source:?} unavailable: {e:#}");
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no video stream source available for {video_id}")))
     }
 
     async fn visionos_hls(&self, video_id: &str) -> anyhow::Result<innertube::HlsStream> {

@@ -66,6 +66,8 @@ pub enum Format {
     SafariHls,
     /// A progressive MP4 with video and audio, for the video download fallback.
     VideoMp4(u32),
+    /// A video-only fragmented MP4 stream, for last-resort playback fallback.
+    VideoDash(u32),
     /// AAC audio with the modern challenge solver, for caption generation.
     CaptionAudio,
 }
@@ -75,6 +77,8 @@ pub struct Stream {
     pub size: u64,
     pub duration_ms: u64,
     pub user_agent: String,
+    pub width: u32,
+    pub height: u32,
     /// youtube.com cookies yt-dlp saved changed, as `Set-Cookie` lines.
     pub replaced: Vec<String>,
     /// When the stream may be fetched (Unix time, s). The TV player's URLs come with
@@ -273,7 +277,7 @@ fn extractor_args(format: Format, version: Option<&str>) -> String {
     // Versions are dates (`2026.11.23`, nightlies add a time), so they sort as text.
     let variant = if version.is_some_and(|v| v < "2026.11.23") { "tv" } else { "" };
     match format {
-        Format::File | Format::Opus | Format::VideoMp4(_) | Format::CaptionAudio => format!("youtube:player_js_variant={variant}"),
+        Format::File | Format::Opus | Format::VideoMp4(_) | Format::VideoDash(_) | Format::CaptionAudio => format!("youtube:player_js_variant={variant}"),
         Format::SafariHls => format!("youtube:player_client=web_safari;player_js_variant={variant}"),
     }
 }
@@ -316,7 +320,7 @@ fn run(bin: &Path, version: Option<&str>, runtime: Option<&str>, data_dir: &Path
     let selector = selector(format);
     cmd.args(["--extractor-args", &extractor_args(format, version)]);
     // Recent yt-dlp needs its official EJS component to resolve some video URLs.
-    if matches!(format, Format::VideoMp4(_) | Format::CaptionAudio) {
+    if matches!(format, Format::VideoMp4(_) | Format::VideoDash(_) | Format::CaptionAudio) {
         cmd.args(["--remote-components", "ejs:github"]);
     }
     // No colours, even if its own config asks for them: `warnings` reads its stderr.
@@ -406,6 +410,8 @@ fn run(bin: &Path, version: Option<&str>, runtime: Option<&str>, data_dir: &Path
         size: v["filesize"].as_u64().unwrap_or(0),
         duration_ms: v["duration"].as_f64().map_or(0, |d| (d * 1000.0) as u64),
         user_agent: v["http_headers"]["User-Agent"].as_str().unwrap_or_default().to_owned(),
+        width: v["width"].as_u64().unwrap_or(0) as u32,
+        height: v["height"].as_u64().unwrap_or(0) as u32,
         available_at: v["available_at"].as_f64(),
         opus: is_opus(&v),
     })
@@ -422,6 +428,10 @@ fn selector(format: Format) -> String {
         Format::VideoMp4(max_height) => {
             let cap = if max_height == 0 { String::new() } else { format!("[height<={max_height}]") };
             format!("best[ext=mp4][vcodec!=none][acodec!=none]{cap}")
+        }
+        Format::VideoDash(max_height) => {
+            let cap = if max_height == 0 { String::new() } else { format!("[height<={max_height}]") };
+            format!("bestvideo[ext=mp4][vcodec^=avc1]{cap}/bestvideo[ext=mp4]{cap}/bestvideo[ext=mp4]")
         }
         Format::SafariHls => {
             // The smallest video rendition with AAC-LC. Lower ones use HE-AAC. `worst` would

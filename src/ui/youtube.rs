@@ -164,6 +164,8 @@ pub struct YtState {
     pub watch_id: String,
     pub available_qualities: Vec<u32>,
     pub video_failed_id: Option<String>,
+    pub video_failed_sources: Vec<crate::innertube::VideoSource>,
+    pub video_fallback_video_id: String,
     pub watch: Option<YtWatchData>,
     pub watch_loading: bool,
     pub watch_error: Option<String>,
@@ -261,6 +263,8 @@ impl Default for YtState {
             watch_id: String::new(),
             available_qualities: Vec::new(),
             video_failed_id: None,
+            video_failed_sources: Vec::new(),
+            video_fallback_video_id: String::new(),
             watch: None,
             watch_loading: false,
             watch_error: None,
@@ -646,6 +650,23 @@ fn request_watch_later(app: &mut App, video_id: &str) {
         return;
     }
     app.backend.request(Req::YtWatchLaterAdd { video_id: video_id.to_owned() });
+}
+
+fn request_watch_later_remove(app: &mut App, video_id: &str) {
+    if !app.logged_in {
+        app.toast(crate::tr!("yt-watch-later-sign-in"));
+        return;
+    }
+    app.backend.request(Req::YtWatchLaterRemove { video_id: video_id.to_owned() });
+}
+
+fn in_watch_later(app: &App, video_id: &str) -> bool {
+    app.page == Page::YtLibrary(YtLibKind::WatchLater)
+        || app
+            .yt_state
+            .lib_watch_later
+            .as_ref()
+            .is_some_and(|f| f.videos.iter().any(|x| x.id == video_id))
 }
 
 fn yt_video_thumb(v: &YtVideo) -> String {
@@ -1832,8 +1853,15 @@ fn watch_player(app: &mut App, ui: &mut Ui, video_id: &str, wd: Option<&YtWatchD
                 ui.painter().text(retry_r.center(), Align2::CENTER_CENTER, crate::tr!("yt-retry"), theme::semibold(12.0), Color32::WHITE);
                 if r_resp.clicked() {
                     app.yt_state.video_failed_id = None;
+                    app.yt_state.video_failed_sources.clear();
+                    app.yt_state.video_fallback_video_id = track.id.clone();
                     app.video = Some((track.id.clone(), None));
-                    app.backend.request(Req::VideoStream { video_id: track.id.clone(), max_height: app.video_quality });
+                    app.backend.request(Req::VideoStream {
+                        video_id: track.id.clone(),
+                        max_height: app.video_quality,
+                        skip_sources: Vec::new(),
+                        refused_source: None,
+                    });
                 }
             } else {
                 let loading = app.video.as_ref().is_some_and(|(id, p)| id == &track.id && p.as_ref().is_none_or(|pl| !pl.failed()));
@@ -2532,7 +2560,11 @@ fn watch_queue_panel(app: &mut App, ui: &mut Ui) {
                         if widgets::menu_action(ui, Some(icon::X), crate::tr!("ui-remove-queue")) {
                             app.actions.push(Action::QueueRemove(i));
                         }
-                        if widgets::menu_action(ui, Some(icon::HISTORY), crate::tr!("yt-save-to-watch-later")) {
+                        if in_watch_later(app, &tr.id) {
+                            if widgets::menu_action(ui, Some(icon::TRASH_2), crate::tr!("yt-remove-from-watch-later")) {
+                                request_watch_later_remove(app, &tr.id);
+                            }
+                        } else if widgets::menu_action(ui, Some(icon::HISTORY), crate::tr!("yt-save-to-watch-later")) {
                             request_watch_later(app, &tr.id);
                         }
                         if widgets::menu_action(ui, Some(icon::LIST_CHECKS), crate::tr!("yt-save-to-playlist")) {
@@ -2797,7 +2829,11 @@ fn video_context_menu(app: &mut App, _ui: &Ui, resp: &egui::Response, v: &YtVide
         if widgets::menu_action(ui, Some(icon::LIST_PLUS), crate::tr!("yt-add-to-queue")) {
             app.actions.push(Action::Enqueue(v.into_track()));
         }
-        if widgets::menu_action(ui, Some(icon::HISTORY), crate::tr!("yt-save-to-watch-later")) {
+        if in_watch_later(app, &v.id) {
+            if widgets::menu_action(ui, Some(icon::TRASH_2), crate::tr!("yt-remove-from-watch-later")) {
+                request_watch_later_remove(app, &v.id);
+            }
+        } else if widgets::menu_action(ui, Some(icon::HISTORY), crate::tr!("yt-save-to-watch-later")) {
             request_watch_later(app, &v.id);
         }
         if widgets::menu_action(ui, Some(icon::LIST_CHECKS), crate::tr!("yt-save-to-playlist")) {
@@ -2829,8 +2865,11 @@ fn paint_thumb_quick_actions(app: &mut App, ui: &mut Ui, thumb_r: Rect, v: &YtVi
     let q_r = Rect::from_min_size(pos2(thumb_r.right() - 32.0, thumb_r.top() + 6.0), Vec2::splat(26.0));
     let wl_r = Rect::from_min_size(pos2(thumb_r.right() - 62.0, thumb_r.top() + 6.0), Vec2::splat(26.0));
 
+    let on_wl = app.page == Page::YtLibrary(YtLibKind::WatchLater);
+    let wl_glyph = if on_wl { icon::TRASH_2 } else { icon::HISTORY };
+    let wl_tip = if on_wl { crate::tr!("yt-remove-from-watch-later") } else { crate::tr!("yt-nav-watch-later") };
     for (rect, id_tag, glyph, tip, is_wl) in [
-        (wl_r, "wl", icon::HISTORY, crate::tr!("yt-nav-watch-later"), true),
+        (wl_r, "wl", wl_glyph, wl_tip, true),
         (q_r, "eq", icon::LIST_PLUS, crate::tr!("yt-add-to-queue"), false),
     ] {
         let btn_resp = ui
@@ -2847,7 +2886,11 @@ fn paint_thumb_quick_actions(app: &mut App, ui: &mut Ui, thumb_r: Rect, v: &YtVi
         if btn_resp.clicked() {
             clicked = true;
             if is_wl {
-                request_watch_later(app, &v.id);
+                if on_wl {
+                    request_watch_later_remove(app, &v.id);
+                } else {
+                    request_watch_later(app, &v.id);
+                }
             } else {
                 app.actions.push(Action::Enqueue(v.into_track()));
             }
